@@ -1,6 +1,17 @@
 #include "unity_font.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdio>
+#include "fontsys.h"
+#include "platform.h"
+#include "stb_truetype.h"
+// Dummy GDI device-context handle: the Linux path keeps the signatures but ignores it.
+typedef int HDC;
+static inline HDC CreateCompatibleDC(void*) { return 0; }
+static inline void DeleteDC(HDC) {}
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +25,14 @@
 namespace {
 
 // ------------------------------------------------------------------ GDI glyph rasterisation
+struct RasterGlyph {
+    int bw = 0, bh = 0;         // black-box size, pixels (top-down rows)
+    std::vector<uint8_t> cov;   // bw*bh, 0..255 coverage, row 0 = top
+    double originX = 0, originY = 0;  // baseline -> top-left of black box, pixels
+    double advance = 0;
+};
+
+#ifdef _WIN32
 const MAT2 kIdent = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
 
 HFONT make_font(const wchar_t* family, int em) {
@@ -36,13 +55,6 @@ int ref_height(HDC dc, const wchar_t* family, int em, wchar_t ch) {
     DeleteObject(f);
     return r == GDI_ERROR ? 0 : (int)gm.gmptGlyphOrigin.y;
 }
-
-struct RasterGlyph {
-    int bw = 0, bh = 0;         // black-box size, GDI pixels (top-down rows)
-    std::vector<uint8_t> cov;   // bw*bh, 0..255 coverage, row 0 = top
-    double originX = 0, originY = 0;  // baseline -> top-left of black box, GDI pixels
-    double advance = 0;
-};
 
 bool rasterize(HDC dc, const wchar_t* family, int em, char32_t cp, RasterGlyph& out) {
     if (cp > 0xFFFF) return false;  // every Vietnamese letter is in the BMP
@@ -83,6 +95,76 @@ bool rasterize(HDC dc, const wchar_t* family, int em, char32_t cp, RasterGlyph& 
     DeleteObject(f);
     return true;
 }
+#else  // --------------------------------------------------------- POSIX (stb_truetype)
+
+struct UFace {
+    std::vector<unsigned char> buf;
+    stbtt_fontinfo info{};
+    bool ok = false;
+};
+
+// Load (and cache) a face by requested family name.
+static UFace* face_for(const wchar_t* family) {
+    static std::map<std::wstring, UFace> cache;
+    auto it = cache.find(family);
+    if (it != cache.end()) return it->second.ok ? &it->second : nullptr;
+    UFace& fc = cache[family];
+    std::string fam;
+    for (const wchar_t* p = family; *p; p++) plat::utf8_append(fam, (char32_t)*p);
+    fs::path p;
+    int idx = 0;
+    if (fontsys::find_font(fam, false, false, p, idx)) {
+        FILE* f = plat::fopen_path(p, "rb");
+        if (f) {
+            plat::fseek64(f, 0, SEEK_END);
+            long n = (long)plat::ftell64(f);
+            plat::fseek64(f, 0, SEEK_SET);
+            fc.buf.resize((size_t)n);
+            if (n > 0 && fread(fc.buf.data(), 1, (size_t)n, f) == (size_t)n) {
+                int off = stbtt_GetFontOffsetForIndex(fc.buf.data(), idx);
+                if (off < 0) off = 0;
+                fc.ok = stbtt_InitFont(&fc.info, fc.buf.data(), off) != 0;
+            }
+            fclose(f);
+        }
+    }
+    return fc.ok ? &fc : nullptr;
+}
+
+int ref_height(HDC, const wchar_t* family, int em, wchar_t ch) {
+    UFace* fc = face_for(family);
+    if (!fc) return 0;
+    float s = stbtt_ScaleForMappingEmToPixels(&fc->info, (float)em);
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    stbtt_GetCodepointBitmapBox(&fc->info, (int)ch, s, s, &x0, &y0, &x1, &y1);
+    return -y0;  // top of black box above baseline
+}
+
+bool rasterize(HDC, const wchar_t* family, int em, char32_t cp, RasterGlyph& out) {
+    if (cp > 0xFFFF) return false;
+    UFace* fc = face_for(family);
+    if (!fc) return false;
+    int gi = stbtt_FindGlyphIndex(&fc->info, (int)cp);
+    if (gi == 0) return false;
+    float s = stbtt_ScaleForMappingEmToPixels(&fc->info, (float)em);
+    int adv = 0, lsb = 0;
+    stbtt_GetGlyphHMetrics(&fc->info, gi, &adv, &lsb);
+    out.advance = adv * s;
+    int bw = 0, bh = 0, xoff = 0, yoff = 0;
+    unsigned char* bmp = stbtt_GetGlyphBitmap(&fc->info, s, s, gi, &bw, &bh, &xoff, &yoff);
+    out.originX = xoff;
+    out.originY = -yoff;  // top above baseline (GDI gmptGlyphOrigin.y)
+    out.bw = bw;
+    out.bh = bh;
+    if (bmp && bw > 0 && bh > 0) {
+        out.cov.assign(bmp, bmp + (size_t)bw * bh);  // 8-bit coverage, row 0 = top
+    } else {
+        out.bw = out.bh = 0;
+    }
+    if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+    return true;
+}
+#endif  // _WIN32
 
 // ------------------------------------------------------------------ exact 2D Euclidean distance transform
 // Felzenszwalb & Huttenlocher's lower-envelope-of-parabolas algorithm: squared distance from every

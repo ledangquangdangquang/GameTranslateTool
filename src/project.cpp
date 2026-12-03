@@ -1268,6 +1268,9 @@ void Project::translate(bool all, std::atomic<bool>& stop, std::atomic<int>& don
     done = 0;
     int failed = 0;
     auto lastSave = std::chrono::steady_clock::now();
+    // rolling window of recent (source, translation) pairs for context mode (local engine)
+    bool useCtx = engine.kind == EngineConfig::Local && engine.context;
+    std::vector<std::pair<std::string, std::string>> ctx;
     for (size_t i : todo) {
         if (stop) break;
         std::string en;
@@ -1279,10 +1282,15 @@ void Project::translate(bool all, std::atomic<bool>& stop, std::atomic<int>& don
         auto c = cache.find(en);
         if (c != cache.end()) vi = c->second;
         else {
+            if (useCtx) tr.set_context(ctx);
             vi = tr.translate(en);
             if (engine.kind == EngineConfig::Google)  // be gentle with the free endpoint
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (vi) cache[en] = *vi;
+        }
+        if (useCtx && vi && !vi->empty() && *vi != en) {  // keep the last 3 real lines as context
+            ctx.emplace_back(en, *vi);
+            if (ctx.size() > 3) ctx.erase(ctx.begin());
         }
         if (!vi) {
             failed++;

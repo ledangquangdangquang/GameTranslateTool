@@ -5,8 +5,13 @@
 //   unitytl-cli restore <game folder>
 //   unitytl-cli log <game folder>
 //   unitytl-cli probe <any folder> [--top N]   (diagnostic: no known kind found text - where IS it?)
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <clocale>
+#endif
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -14,6 +19,7 @@
 #include "probe.h"
 #include "project.h"
 
+#ifdef _WIN32
 static void say(const std::string& s) {
     std::string line = s + "\n";
     DWORD w;
@@ -36,6 +42,18 @@ int wmain(int argc, wchar_t** wargv) {
         WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
         args.push_back(s);
     }
+#else
+static void say(const std::string& s) {
+    std::string line = s + "\n";
+    fwrite(line.data(), 1, line.size(), stdout);
+    fflush(stdout);
+}
+
+int main(int argc, char** argv) {
+    std::setlocale(LC_CTYPE, "");  // enable Unicode case mapping (towupper/towlower)
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; i++) args.push_back(argv[i]);
+#endif
     if (args.size() < 3) {
         say("unitytl-cli scan|translate|inject|restore|log|probe <thu muc game> [--all] [--limit N] [--top N]");
         return 2;
@@ -80,7 +98,7 @@ int wmain(int argc, wchar_t** wargv) {
                 watcher = std::thread([&] {
                     while (!stop && (total == 0 || done < total)) {
                         if (done >= limit) stop = true;
-                        Sleep(50);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 });
             p.translate(all, stop, done, total, say, engine);

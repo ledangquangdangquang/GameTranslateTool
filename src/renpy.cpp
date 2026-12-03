@@ -1,6 +1,15 @@
 #include "renpy.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+#include "platform.h"
 
 #include <zlib.h>
 
@@ -365,25 +374,40 @@ static void extra_strings(const fs::path& gameDir, const fs::path& out, const st
 }
 
 // ------------------------------------------------------------------ generate
-static fs::path find_python(const fs::path& root) {
+static fs::path find_python(const fs::path& root, const std::string& name) {
     std::error_code ec;
+#ifdef _WIN32
+    (void)name;
     for (const char* d : {"py3-windows-x86_64", "windows-x86_64", "py2-windows-x86_64", "windows-i686", "py3-windows-i686"})
         if (fs::exists(root / "lib" / d / "python.exe", ec)) return root / "lib" / d / "python.exe";
+#else
+    // Ren'Py's bundled interpreter locates its own stdlib from its executable *name*: the game ships a
+    // copy of python renamed to the game (e.g. lib/linux-x86_64/DDLC). Run as plain "python" it fails
+    // with "No module named site", so prefer the game-named binary; fall back to "python".
+    for (const char* d : {"py3-linux-x86_64", "linux-x86_64", "py2-linux-x86_64", "py3-linux-i686", "linux-i686"}) {
+        fs::path dir = root / "lib" / d;
+        if (fs::exists(dir / u8path(name), ec)) return dir / u8path(name);
+    }
+    for (const char* d : {"py3-linux-x86_64", "linux-x86_64", "py2-linux-x86_64", "py3-linux-i686", "linux-i686"})
+        if (fs::exists(root / "lib" / d / "python", ec)) return root / "lib" / d / "python";
+#endif
     return {};
 }
 
 // Hard link (same volume, no copy) or copy. Only for files Ren'Py never writes: archives and media.
 static void link_or_copy(const fs::path& from, const fs::path& to) {
-    if (CreateHardLinkW(to.wstring().c_str(), from.wstring().c_str(), nullptr)) return;
-    fs::copy_file(from, to, fs::copy_options::overwrite_existing);
+    std::error_code ec;
+    fs::create_hard_link(from, to, ec);
+    if (!ec) return;
+    fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
 }
 
 bool renpy_generate(const fs::path& root, const std::string& name, const std::string& lang, const fs::path& out,
                     const std::function<void(const std::string&)>& log) {
     std::error_code ec;
-    fs::path py = find_python(root), script = root / u8path(name + ".py");
+    fs::path py = find_python(root, name), script = root / u8path(name + ".py");
     if (py.empty() || !fs::exists(script, ec)) {
-        log("  ! khong tim thay lib/*/python.exe hoac " + name + ".py cua game");
+        log("  ! khong tim thay trinh Python cua Ren'Py (lib/*/" + name + " hoac python) hoac " + name + ".py");
         return false;
     }
     fs::path tmp = root / "_unitytl_renpy_tmp", game = root / "game";
@@ -522,12 +546,13 @@ bool renpy_generate(const fs::path& root, const std::string& name, const std::st
                "    except Exception:\n"
                "        pass\n");
 
+    log("  chay Ren'Py cua game: translate " + lang + " ...");
+#ifdef _WIN32
     std::wstring cmd = L"\"" + py.wstring() + L"\" \"" + script.wstring() + L"\" \"" + tmp.wstring() +
                        L"\" translate " + u8path(lang).wstring();
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
-    log("  chay Ren'Py cua game: translate " + lang + " ...");
     bool ran = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                               root.wstring().c_str(), &si, &pi);
     DWORD code = 1;
@@ -537,6 +562,32 @@ bool renpy_generate(const fs::path& root, const std::string& name, const std::st
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
+#else
+    std::string pyS = pathstr(py), scriptS = pathstr(script), tmpS = pathstr(tmp), rootS = pathstr(root);
+    // Mirror the game's own launcher: <lib/plat/NAME> -EO <NAME>.py <basedir> translate <lang>
+    std::vector<std::string> a = {pyS, "-EO", scriptS, tmpS, "translate", lang};
+    std::vector<char*> argv;
+    for (auto& s : a) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    // ld.so needs the bundled .so dir (libpython2.7.so, SDL...) on LD_LIBRARY_PATH.
+    std::string libDir = pathstr(py.parent_path());
+    std::string prev = getenv("LD_LIBRARY_PATH") ? getenv("LD_LIBRARY_PATH") : "";
+    setenv("LD_LIBRARY_PATH", (libDir + (prev.empty() ? "" : ":" + prev)).c_str(), 1);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addchdir_np(&fa, rootS.c_str());
+    pid_t pid = 0;
+    bool ran = posix_spawnp(&pid, pyS.c_str(), &fa, nullptr, argv.data(), environ) == 0;
+    posix_spawn_file_actions_destroy(&fa);
+    if (prev.empty()) unsetenv("LD_LIBRARY_PATH");
+    else setenv("LD_LIBRARY_PATH", prev.c_str(), 1);
+    int code = 1;
+    if (ran) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
+#endif
     fs::path made = tmp / "game" / "tl" / u8path(lang);
     bool ok = ran && fs::is_directory(made, ec) && !fs::is_empty(made, ec);
     if (ok) {

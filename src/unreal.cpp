@@ -1,6 +1,12 @@
 #include "unreal.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -8,7 +14,12 @@
 
 #include "csv.h"
 #include "formats.h"  // is_english
+#include "platform.h"
 #include "ttf.h"
+
+#ifndef _WIN32
+extern char** environ;
+#endif
 
 namespace {
 
@@ -22,6 +33,12 @@ bool ends_with(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+#ifndef _WIN32
+std::wstring to_wide(const std::string& s) {
+    std::u32string u = plat::utf8_to_utf32(s);
+    return std::wstring(u.begin(), u.end());
+}
+#else
 std::wstring to_wide(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -29,6 +46,7 @@ std::wstring to_wide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
     return w;
 }
+#endif
 
 std::wstring quote(const std::wstring& a) {
     if (a.find(L' ') == std::wstring::npos && !a.empty()) return a;
@@ -45,6 +63,68 @@ std::string trim(std::string s) {
 // -1 if the process couldn't even start. Same CreateProcessW/CREATE_NO_WINDOW idea as renpy.cpp's
 // template-generation call, plus a pipe to actually read the tool's own output (repak/UnrealLocres are
 // external tools whose errors matter - unlike the game's own Ren'Py, whose stdout was never needed).
+#ifndef _WIN32
+static std::string wide_to_utf8(const std::wstring& w) {
+    std::string o;
+    for (wchar_t c : w) plat::utf8_append(o, (char32_t)c);
+    return o;
+}
+
+// Runs `exe args...`, capturing combined stdout+stderr. Windows .exe tools are
+// launched through wine (if present). Returns exit code, or -1 if it can't start.
+int run_capture(const fs::path& exe, const std::vector<std::wstring>& args, std::string& out) {
+    std::vector<std::string> argv8;
+    std::string exePath = pathstr(exe);
+    if (ends_with(lower(exePath), ".exe")) argv8.push_back("wine");
+    argv8.push_back(exePath);
+    for (auto& a : args) argv8.push_back(wide_to_utf8(a));
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 2);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+
+    std::vector<char*> cargv;
+    for (auto& s : argv8) cargv.push_back(const_cast<char*>(s.c_str()));
+    cargv.push_back(nullptr);
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, cargv[0], &fa, nullptr, cargv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (rc != 0) { close(pipefd[0]); return -1; }
+
+    std::string raw;
+    char chunk[8192];
+    ssize_t n;
+    while ((n = read(pipefd[0], chunk, sizeof chunk)) > 0) raw.append(chunk, (size_t)n);
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    out = raw;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+fs::path exe_dir() {
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return fs::current_path();
+    buf[n] = 0;
+    return fs::path(buf).parent_path();
+}
+
+fs::path local_appdata() {
+    const char* x = getenv("XDG_DATA_HOME");
+    if (x && *x) return fs::path(x);
+    const char* h = getenv("HOME");
+    return h ? fs::path(h) / ".local" / "share" : fs::path();
+}
+#else
 int run_capture(const fs::path& exe, const std::vector<std::wstring>& args, std::string& out) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -91,6 +171,7 @@ fs::path local_appdata() {
     const wchar_t* p = _wgetenv(L"LOCALAPPDATA");
     return p ? fs::path(p) : fs::path();
 }
+#endif
 
 bool read_fstr(const Bytes& b, size_t& off, std::string& out) {
     if (off + 4 > b.size()) return false;
@@ -110,6 +191,11 @@ UnrealTools find_unreal_tools() {
     fs::path base = exe_dir();
     for (int up = 0; up < 4; up++, base = base.parent_path()) {
         fs::path tools = base / "tools";
+#ifndef _WIN32
+        // Prefer native Linux binaries if present, else fall back to the .exe (run via wine).
+        if (t.repak.empty() && fs::exists(tools / "repak", ec)) t.repak = tools / "repak";
+        if (t.unrealLocres.empty() && fs::exists(tools / "UnrealLocres", ec)) t.unrealLocres = tools / "UnrealLocres";
+#endif
         if (t.repak.empty() && fs::exists(tools / "repak.exe", ec)) t.repak = tools / "repak.exe";
         if (t.unrealLocres.empty() && fs::exists(tools / "UnrealLocres.exe", ec)) t.unrealLocres = tools / "UnrealLocres.exe";
         if (!t.repak.empty() && !t.unrealLocres.empty()) break;

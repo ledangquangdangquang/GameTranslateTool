@@ -2,9 +2,12 @@
 // and checks every placeholder/tag survived (translation_ok):
 //   tltest <file.json> <filter> [max] [port]
 // g++ -std=c++17 -O2 -Isrc -o build/tltest.exe tests/tltest.cpp src/translate.cpp src/json.cpp src/bytes.cpp -static -municode -lwinhttp
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdio>
+#include <cstdlib>
 
 #include "../src/bytes.h"
 #include "../src/json.h"
@@ -12,21 +15,24 @@
 
 static void say(const std::string& s) {
     std::string line = s + "\n";
+#ifdef _WIN32
     DWORD w;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), (DWORD)line.size(), &w, nullptr);
+#else
+    fwrite(line.data(), 1, line.size(), stdout);
+#endif
 }
 
-int wmain(int argc, wchar_t** argv) {
+int main(int argc, char** argv) {
     if (argc < 3) {
         say("tltest <file.json> <filter> [max] [port]");
         return 2;
     }
-    std::wstring wf = argv[2];
-    std::string filter(wf.begin(), wf.end());
-    int max = argc > 3 ? _wtoi(argv[3]) : 20;
+    std::string filter = argv[2];
+    int max = argc > 3 ? atoi(argv[3]) : 20;
     EngineConfig eng;
     eng.kind = EngineConfig::Local;
-    if (argc > 4) eng.port = _wtoi(argv[4]);
+    if (argc > 4) eng.port = atoi(argv[4]);
     Json j = Json::parse(read_text(argv[1]));
     Translator tr(Glossary{}, eng);
     int n = 0, ok = 0, fail = 0;

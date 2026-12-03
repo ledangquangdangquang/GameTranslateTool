@@ -1,7 +1,14 @@
 #include "translate.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cwctype>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -9,6 +16,18 @@
 
 #include "bytes.h"
 #include "json.h"
+#include "platform.h"
+
+#ifndef _WIN32
+#include <cstdio>
+typedef unsigned long DWORD;
+#define INTERNET_DEFAULT_HTTPS_PORT 443
+// Win32 character-classification shims (wchar_t is UTF-32 on Linux).
+static bool IsCharAlphaW(wchar_t c) { return iswalpha((wint_t)c) != 0; }
+static bool IsCharLowerW(wchar_t c) { return iswlower((wint_t)c) != 0; }
+static void CharLowerBuffW(wchar_t* p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (wchar_t)towlower((wint_t)p[i]); }
+static void CharUpperBuffW(wchar_t* p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (wchar_t)towupper((wint_t)p[i]); }
+#endif
 
 // ------------------------------------------------------------------ glossary
 Glossary Glossary::load_or_default(const std::string& pathUtf8) {
@@ -478,6 +497,17 @@ static bool english_plural_of(const std::string& one, const std::string& many) {
     return many == one + "s" || many == one + "es";
 }
 
+#ifndef _WIN32
+static std::wstring widen(const std::string& s) {
+    std::u32string u = plat::utf8_to_utf32(s);
+    return std::wstring(u.begin(), u.end());
+}
+static std::string narrow(const std::wstring& w) {
+    std::string o;
+    for (wchar_t c : w) plat::utf8_append(o, (char32_t)c);
+    return o;
+}
+#else
 static std::wstring widen(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -492,6 +522,7 @@ static std::string narrow(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
 }
+#endif
 
 static bool has_ascii_letter(const std::string& s) {
     for (unsigned char c : s) if (std::isalpha(c)) return true;
@@ -562,6 +593,112 @@ static std::string url_encode(const std::string& s) {
 }
 
 // ------------------------------------------------------------------ HTTP
+#ifndef _WIN32
+// Minimal HTTP/1.1 client over a raw TCP socket (plain HTTP only; used for the
+// local llama-server and Google translate goes through the Windows path only).
+HttpResult http_request(const wchar_t* method, const wchar_t* host, int port, bool https, const std::wstring& path,
+                        const std::string& contentType, const std::string& body, int timeoutMs) {
+    HttpResult res;
+    std::string hostS = narrow(host);
+    std::string methodS = narrow(method);
+    std::string pathS = narrow(path);
+
+    if (https) {
+        // No TLS stack in this build: delegate HTTPS to the curl CLI.
+        std::string url = "https://" + hostS + pathS;
+        fs::path bodyFile;
+        if (!body.empty()) {
+            bodyFile = fs::temp_directory_path() / ("unitytl_req_" + std::to_string(::getpid()) + ".bin");
+            FILE* bf = plat::fopen_path(bodyFile, "wb");
+            if (bf) { fwrite(body.data(), 1, body.size(), bf); fclose(bf); }
+        }
+        std::string cmd = "curl -sS -L --max-time " + std::to_string(timeoutMs / 1000 + 1) +
+                          " -w '\\n%{http_code}' -X " + methodS;
+        if (!contentType.empty()) cmd += " -H 'Content-Type: " + contentType + "'";
+        if (!bodyFile.empty()) cmd += " --data-binary @'" + pathstr(bodyFile) + "'";
+        cmd += " '" + url + "'";
+        FILE* p = popen(cmd.c_str(), "r");
+        if (!p) { if (!bodyFile.empty()) { std::error_code ec; fs::remove(bodyFile, ec); } return res; }
+        std::string out;
+        char rb[8192];
+        size_t rn;
+        while ((rn = fread(rb, 1, sizeof rb, p)) > 0) out.append(rb, rn);
+        pclose(p);
+        if (!bodyFile.empty()) { std::error_code ec; fs::remove(bodyFile, ec); }
+        size_t nl = out.find_last_of('\n');
+        if (nl != std::string::npos) {
+            res.status = atoi(out.c_str() + nl + 1);
+            res.body = out.substr(0, nl);
+        }
+        return res;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* ai = nullptr;
+    if (getaddrinfo(hostS.c_str(), std::to_string(port).c_str(), &hints, &ai) != 0) return res;
+    int fd = -1;
+    for (addrinfo* p = ai; p; p = p->ai_next) {
+        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) continue;
+        timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(ai);
+    if (fd < 0) return res;
+
+    std::string req = methodS + " " + pathS + " HTTP/1.1\r\nHost: " + hostS + "\r\nConnection: close\r\n";
+    if (!contentType.empty()) req += "Content-Type: " + contentType + "\r\n";
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    req += body;
+    for (size_t sent = 0; sent < req.size();) {
+        ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) { close(fd); return res; }
+        sent += (size_t)n;
+    }
+
+    std::string raw;
+    char buf[16384];
+    ssize_t n;
+    while ((n = recv(fd, buf, sizeof buf, 0)) > 0) raw.append(buf, (size_t)n);
+    close(fd);
+
+    size_t hdrEnd = raw.find("\r\n\r\n");
+    if (hdrEnd == std::string::npos) return res;
+    // status line: "HTTP/1.1 200 OK"
+    size_t sp = raw.find(' ');
+    if (sp != std::string::npos) res.status = atoi(raw.c_str() + sp + 1);
+    std::string headers = raw.substr(0, hdrEnd);
+    std::string payload = raw.substr(hdrEnd + 4);
+
+    // de-chunk if needed
+    std::string lower = headers;
+    for (char& c : lower) c = (char)tolower((unsigned char)c);
+    if (lower.find("transfer-encoding: chunked") != std::string::npos) {
+        std::string out;
+        size_t i = 0;
+        while (i < payload.size()) {
+            size_t eol = payload.find("\r\n", i);
+            if (eol == std::string::npos) break;
+            long len = strtol(payload.substr(i, eol - i).c_str(), nullptr, 16);
+            if (len <= 0) break;
+            i = eol + 2;
+            if (i + (size_t)len > payload.size()) break;
+            out.append(payload, i, (size_t)len);
+            i += (size_t)len + 2;
+        }
+        res.body = out;
+    } else {
+        res.body = payload;
+    }
+    return res;
+}
+#else
 HttpResult http_request(const wchar_t* method, const wchar_t* host, int port, bool https, const std::wstring& path,
                         const std::string& contentType, const std::string& body, int timeoutMs) {
     HttpResult res;
@@ -598,6 +735,7 @@ HttpResult http_request(const wchar_t* method, const wchar_t* host, int port, bo
     WinHttpCloseHandle(ses);
     return res;
 }
+#endif
 
 // ------------------------------------------------------------------ local model (llama-server)
 static const char* lang_name(const std::string& code) {
@@ -612,15 +750,23 @@ bool local_server_ready(int port) {
     return http_request(L"GET", L"127.0.0.1", port, false, L"/health", "", "", 1500).status == 200;
 }
 
-std::optional<std::string> local_translate(const std::string& text, const std::string& to, int port, double temperature) {
-    // prompt + sampling from the Hy-MT2 model card (no system prompt)
-    std::string prompt = std::string("Translate the following text into ") + lang_name(to) +
-                         ". Note that you should only output the translated result without any additional "
-                         "explanation:\n\n" + text;
+std::optional<std::string> local_translate(const std::string& text, const std::string& to, int port, double temperature,
+                                           const std::vector<std::pair<std::string, std::string>>& context) {
+    auto make_prompt = [&](const std::string& t) {
+        return std::string("Translate the following text into ") + lang_name(to) +
+               ". Note that you should only output the translated result without any additional "
+               "explanation:\n\n" + t;
+    };
+    Json msgs = Json::array();
+    // Prior lines as a short conversation so pronouns/tone stay consistent across dialogue.
+    for (auto& pr : context) {
+        if (pr.first.empty() || pr.second.empty() || pr.first.size() > 300) continue;
+        Json u = Json::object(); u["role"] = Json("user"); u["content"] = Json(make_prompt(pr.first)); msgs.push(u);
+        Json aMsg = Json::object(); aMsg["role"] = Json("assistant"); aMsg["content"] = Json(pr.second); msgs.push(aMsg);
+    }
     Json msg = Json::object();
     msg["role"] = Json("user");
-    msg["content"] = Json(prompt);
-    Json msgs = Json::array();
+    msg["content"] = Json(make_prompt(text));
     msgs.push(msg);
     Json req = Json::object();
     req["messages"] = msgs;
@@ -825,7 +971,8 @@ std::optional<std::string> Translator::engine(const std::string& text, double te
     std::optional<std::string> r;
     if (eng_.kind == EngineConfig::Local) {
         bool caps = all_upper(text);
-        r = local_translate(caps ? sentence_case(text) : text, to_, eng_.port, temperature);
+        r = local_translate(caps ? sentence_case(text) : text, to_, eng_.port, temperature,
+                            eng_.context ? context_ : std::vector<std::pair<std::string, std::string>>{});
         if (r && caps) r = recase(*r, true);
     } else {
         r = google_translate(text, from_, to_);

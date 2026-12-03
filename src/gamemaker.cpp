@@ -1,7 +1,20 @@
 #include "gamemaker.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
+#else
+#include "fontsys.h"
+#include "platform.h"
+#include "stb_image.h"
+#include "stb_image_write.h"
+#include "stb_truetype.h"
+// GDI weight constants used when choosing bold/regular variants.
+#define FW_NORMAL 400
+#define FW_BOLD 700
+#define FW_EXTRABOLD 800
+#define FW_HEAVY 900
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -432,12 +445,24 @@ struct RenderedGlyph {
     int x = 0, y = 0;            // atlas position
 };
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
     std::wstring w(n, 0);
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
     return w;
 }
+#else
+std::wstring widen(const std::string& s) {
+    std::u32string u = plat::utf8_to_utf32(s);
+    return std::wstring(u.begin(), u.end());
+}
+static std::string narrow32(const std::wstring& w) {
+    std::string o;
+    for (wchar_t c : w) plat::utf8_append(o, (char32_t)c);
+    return o;
+}
+#endif
 
 // GameMaker's QOI texture ("fioq" + u16 width + u16 height + u32 data length): an early draft of the
 // QOI format (8/16-bit runs, 8/16/24-bit diffs, colour hash r^g^b^a). Output is BGRA.
@@ -580,6 +605,41 @@ void strip_png_chunks(Bytes& png) {
     png = std::move(out);
 }
 
+#ifndef _WIN32
+bool encode_png(const std::vector<uint8_t>& bgra, int w, int h, Bytes& out) {
+    // stb writes RGBA; GameMaker pages are BGRA, so swap channels for the encoder.
+    std::vector<uint8_t> rgba(bgra.size());
+    for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+        rgba[i] = bgra[i + 2];
+        rgba[i + 1] = bgra[i + 1];
+        rgba[i + 2] = bgra[i];
+        rgba[i + 3] = bgra[i + 3];
+    }
+    out.clear();
+    auto cb = [](void* ctx, void* data, int size) {
+        Bytes* o = (Bytes*)ctx;
+        o->insert(o->end(), (uint8_t*)data, (uint8_t*)data + size);
+    };
+    if (!stbi_write_png_to_func(cb, &out, w, h, 4, rgba.data(), w * 4)) return false;
+    strip_png_chunks(out);
+    return true;
+}
+
+bool decode_png(const uint8_t* png, size_t size, int& w, int& h, std::vector<uint8_t>& bgra) {
+    int comp = 0;
+    unsigned char* px = stbi_load_from_memory(png, (int)size, &w, &h, &comp, 4);
+    if (!px) return false;
+    bgra.resize((size_t)w * h * 4);
+    for (size_t i = 0; i + 3 < bgra.size(); i += 4) {  // RGBA -> BGRA
+        bgra[i] = px[i + 2];
+        bgra[i + 1] = px[i + 1];
+        bgra[i + 2] = px[i];
+        bgra[i + 3] = px[i + 3];
+    }
+    stbi_image_free(px);
+    return true;
+}
+#else
 bool encode_png(const std::vector<uint8_t>& bgra, int w, int h, Bytes& out) {
     IWICImagingFactory* fac = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory,
@@ -657,6 +717,7 @@ bool decode_png(const uint8_t* png, size_t size, int& w, int& h, std::vector<uin
     fac->Release();
     return ok;
 }
+#endif  // !_WIN32
 
 // Rows [top, bottom) holding ink inside the cell (x, y, w, h) of a decoded page; false when empty.
 bool ink_rows(const std::vector<uint8_t>& bgra, int pageW, int x, int y, int w, int h, int& top, int& bottom) {
@@ -671,6 +732,7 @@ bool ink_rows(const std::vector<uint8_t>& bgra, int pageW, int x, int y, int w, 
     return top >= 0;
 }
 
+#ifdef _WIN32
 HFONT make_font(const std::wstring& family, int weight, bool italic, int em, bool pixel = false) {
     LOGFONTW lf{};
     lf.lfHeight = -em;
@@ -801,6 +863,122 @@ std::vector<RenderedGlyph> render(const std::wstring& family, int weight, bool i
     return out;
 }
 
+#else  // ---------------------------------------------------------- POSIX (stb_truetype)
+
+struct GmFace {
+    std::vector<unsigned char> buf;
+    stbtt_fontinfo info{};
+    bool ok = false;
+    bool open(const std::wstring& family, bool bold, bool italic) {
+        ok = false;
+        fs::path p;
+        int idx = 0;
+        if (!fontsys::find_font(narrow32(family), bold, italic, p, idx)) return false;
+        FILE* f = plat::fopen_path(p, "rb");
+        if (!f) return false;
+        plat::fseek64(f, 0, SEEK_END);
+        long n = (long)plat::ftell64(f);
+        plat::fseek64(f, 0, SEEK_SET);
+        buf.resize((size_t)n);
+        bool rd = n > 0 && fread(buf.data(), 1, (size_t)n, f) == (size_t)n;
+        fclose(f);
+        if (!rd) return false;
+        int off = stbtt_GetFontOffsetForIndex(buf.data(), idx);
+        if (off < 0) off = 0;
+        ok = stbtt_InitFont(&info, buf.data(), off) != 0;
+        return ok;
+    }
+    bool has(char32_t c) const { return ok && stbtt_FindGlyphIndex(&info, (int)c) != 0; }
+    float scale(int em) const { return stbtt_ScaleForMappingEmToPixels(&info, (float)em); }
+    int cap_px(int em) const {  // black-box top of 'H' above baseline
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        float s = scale(em);
+        stbtt_GetCodepointBitmapBox(&info, 'H', s, s, &x0, &y0, &x1, &y1);
+        return -y0;
+    }
+};
+
+bool family_has_vietnamese(const std::wstring& family) {
+    GmFace f;
+    if (!f.open(family, false, false)) return false;
+    for (const char32_t* p = kVietnamese; *p; p++)
+        if (!f.has(*p)) return false;
+    return true;
+}
+
+std::vector<RenderedGlyph> render(const std::wstring& family, int weight, bool italic, int emPx, int capPx,
+                                  int& cellH, int& baseline, bool pixel, const std::set<char32_t>& chars,
+                                  std::string& info, std::u32string& missing, bool fold3) {
+    std::vector<RenderedGlyph> out;
+    GmFace face;
+    if (!face.open(family, weight >= 600, italic)) return out;
+    if (capPx > 0) {
+        int cap = face.cap_px(emPx);
+        if (cap > 0) emPx = (int)std::lround((double)emPx * capPx / cap);
+    }
+    if (pixel) emPx = std::max(emPx, 9);
+    int minEm = pixel ? emPx : std::max(6, emPx * 6 / 10);
+    for (int em = emPx; em >= minEm; em--) {
+        float s = face.scale(em);
+        out.clear();
+        missing.clear();
+        int top = 0, bottom = 0;
+        for (char32_t c : chars) {
+            char32_t src = fold3 && c >= 0x500 && c <= 0x559 ? 0x1EA0 + (c - 0x500) : c;
+            if (src > 0xFFFF) { missing += c; continue; }
+            int gi = stbtt_FindGlyphIndex(&face.info, (int)src);
+            if (gi == 0) { missing += c; continue; }
+            int adv = 0, lsb = 0;
+            stbtt_GetGlyphHMetrics(&face.info, gi, &adv, &lsb);
+            RenderedGlyph g;
+            g.ch = c;
+            g.shift = (int)std::lround(adv * s);
+            g.h = cellH;
+            int bw = 0, bh = 0, xoff = 0, yoff = 0;
+            unsigned char* bmp = stbtt_GetGlyphBitmap(&face.info, s, s, gi, &bw, &bh, &xoff, &yoff);
+            if (bmp && bw > 0 && bh > 0) {
+                g.bw = bw;
+                g.bh = bh;
+                g.alpha.resize((size_t)bw * bh);
+                if (pixel)
+                    for (size_t i = 0; i < g.alpha.size(); i++) g.alpha[i] = bmp[i] >= 128 ? 255 : 0;
+                else
+                    for (size_t i = 0; i < g.alpha.size(); i++) g.alpha[i] = bmp[i];
+                g.w = bw;
+                g.offset = xoff;        // left bearing (px)
+                g.inkY = baseline + yoff;  // yoff is top relative to baseline, y-down
+                top = std::max(top, -g.inkY);
+                bottom = std::max(bottom, g.inkY + g.bh - cellH);
+            } else {
+                g.w = std::max(1, g.shift);
+                g.offset = 0;
+                g.inkY = 0;
+            }
+            if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+            out.push_back(std::move(g));
+        }
+        if (pixel && (top > 0 || bottom > 0)) {
+            int grow = std::max(top, 0), extra = grow + std::max(bottom, 0);
+            for (auto& g : out) {
+                if (!g.alpha.empty()) g.inkY += grow;
+                g.h += extra;
+            }
+            info = std::to_string(em) + "px pixel, o chu cao " + std::to_string(cellH) + " -> " +
+                   std::to_string(cellH + extra) + "px";
+            baseline += grow;
+            cellH += extra;
+            break;
+        }
+        if ((top <= 0 && bottom <= 1) || em == minEm) {
+            info = std::to_string(em) + "px" + (pixel ? " pixel" : "") +
+                   (top > 0 ? " (dau tren chu hoa bi cat " + std::to_string(top) + "px)" : "");
+            break;
+        }
+    }
+    return out;
+}
+#endif  // _WIN32
+
 bool pack(std::vector<RenderedGlyph*>& gs, int W, int H) {
     int x = 2, y = 2, rowH = 0;
     for (auto* g : gs) {
@@ -819,10 +997,12 @@ bool pack(std::vector<RenderedGlyph*>& gs, int W, int H) {
 bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string& familyUtf8,
                     const std::string& pixelFamilyUtf8, const std::function<void(const std::string&)>& log,
                     bool fold3) {
+#ifdef _WIN32
     struct Com {  // WIC needs COM on this (worker) thread
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ~Com() { if (SUCCEEDED(hr)) CoUninitialize(); }
     } com;
+#endif
     Win w(data);
     auto [fo, fsz] = w.chunks["FONT"];
     auto [to, tsz] = w.chunks["TPAG"];

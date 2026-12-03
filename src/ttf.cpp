@@ -1,6 +1,13 @@
 #include "ttf.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdio>
+#include "fontsys.h"
+#include "platform.h"
+#include "stb_truetype.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -483,6 +490,83 @@ std::vector<MarkBase> read_gpos(const Font& f) {
 // ------------------------------------------------------------------ marks traced from a Windows font
 using Contours = std::vector<std::vector<std::pair<Pt, bool>>>;
 
+#ifndef _WIN32
+struct Donor {
+    std::vector<unsigned char> buf;
+    stbtt_fontinfo info{};
+    bool ready = false;
+    std::wstring family;
+
+    bool open(const wchar_t* fam, bool bold) {
+        ready = false;
+        family.clear();
+        std::string f8;
+        for (const wchar_t* p = fam; *p; p++) plat::utf8_append(f8, (char32_t)*p);
+        fs::path path;
+        int idx = 0;
+        std::string actual;
+        if (!fontsys::find_font(f8, bold, false, path, idx, &actual)) return false;
+        FILE* fp = plat::fopen_path(path, "rb");
+        if (!fp) return false;
+        plat::fseek64(fp, 0, SEEK_END);
+        long n = (long)plat::ftell64(fp);
+        plat::fseek64(fp, 0, SEEK_SET);
+        buf.resize((size_t)n);
+        bool rd = n > 0 && fread(buf.data(), 1, (size_t)n, fp) == (size_t)n;
+        fclose(fp);
+        if (!rd) return false;
+        int off = stbtt_GetFontOffsetForIndex(buf.data(), idx);
+        if (off < 0) off = 0;
+        ready = stbtt_InitFont(&info, buf.data(), off) != 0;
+        if (ready) {  // report the font actually used, not the requested Windows name
+            std::u32string u = plat::utf8_to_utf32(actual.empty() ? f8 : actual);
+            family = std::wstring(u.begin(), u.end());
+        }
+        return ready;
+    }
+    bool has(wchar_t c) const { return ready && stbtt_FindGlyphIndex(&info, (int)c) != 0; }
+
+    // Outline of `c` in font design units (Y up), as contours of (point, on-curve).
+    bool outline(wchar_t c, Contours& out, Box& bb) const {
+        out.clear();
+        if (!ready) return false;
+        int gid = stbtt_FindGlyphIndex(&info, (int)c);
+        if (gid == 0) return false;
+        stbtt_vertex* verts = nullptr;
+        int nv = stbtt_GetGlyphShape(&info, gid, &verts);
+        if (nv <= 0) { if (verts) stbtt_FreeShape(&info, verts); return false; }
+        std::vector<std::pair<Pt, bool>> cur;
+        auto flush = [&]() { if (cur.size() > 1) out.push_back(cur); cur.clear(); };
+        for (int i = 0; i < nv; i++) {
+            stbtt_vertex& v = verts[i];
+            Pt end{(double)v.x, (double)v.y};
+            if (v.type == STBTT_vmove) {
+                flush();
+                cur.push_back({end, true});
+            } else if (v.type == STBTT_vline) {
+                cur.push_back({end, true});
+            } else if (v.type == STBTT_vcurve) {  // quadratic: control off-curve, end on-curve
+                cur.push_back({Pt{(double)v.cx, (double)v.cy}, false});
+                cur.push_back({end, true});
+            } else {  // STBTT_vcubic: flatten
+                Pt p0 = cur.empty() ? end : cur.back().first;
+                Pt p1{(double)v.cx, (double)v.cy}, p2{(double)v.cx1, (double)v.cy1}, p3 = end;
+                for (int k = 1; k <= 8; k++) {
+                    double t = k / 8.0, u = 1 - t;
+                    cur.push_back({{u*u*u*p0.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x,
+                                    u*u*u*p0.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y}, true});
+                }
+            }
+        }
+        flush();
+        stbtt_FreeShape(&info, verts);
+        for (auto& c2 : out)
+            for (auto& [p, on] : c2)
+                bb.add((int)std::floor(p.x), (int)std::floor(p.y), (int)std::ceil(p.x), (int)std::ceil(p.y));
+        return !out.empty();
+    }
+};
+#else
 struct Donor {
     HDC dc = nullptr;
     HFONT font = nullptr, old = nullptr;
@@ -568,6 +652,7 @@ struct Donor {
         return !out.empty();
     }
 };
+#endif
 
 // contours of a simple glyph (false for a composite / empty one)
 bool decode_simple(const Bytes& d, Contours& out) {

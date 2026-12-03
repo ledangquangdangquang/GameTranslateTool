@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct Glossary {
@@ -19,6 +20,7 @@ struct Glossary {
 struct EngineConfig {
     enum Kind { Google, Local } kind = Google;
     int port = 8080;  // Local: llama-server (OpenAI-compatible) on 127.0.0.1:port
+    bool context = false;  // Local only: feed recent lines as prior chat turns for coherent dialogue
 };
 
 class Translator {
@@ -27,6 +29,8 @@ public:
     // nullopt = network failure or the engine mangled a protected token (keep the line untranslated)
     std::optional<std::string> translate(const std::string& text);
     std::string last_error() const;  // why the last translate() returned nullopt
+    // Recent (source, translation) pairs fed as prior chat turns (local engine, context mode).
+    void set_context(std::vector<std::pair<std::string, std::string>> ctx) { context_ = std::move(ctx); }
 
 private:
     std::optional<std::string> segment(const std::string& seg);
@@ -39,12 +43,14 @@ private:
     bool netFail_ = false;
     std::string from_, to_;
     std::vector<std::pair<std::string, std::string>> terms_;  // longest first
+    std::vector<std::pair<std::string, std::string>> context_;  // prior dialogue lines (local, context mode)
 };
 
 std::optional<std::string> google_translate(const std::string& text, const std::string& from, const std::string& to);
 // Hy-MT style prompt through llama-server /v1/chat/completions on localhost.
 std::optional<std::string> local_translate(const std::string& text, const std::string& to, int port,
-                                           double temperature = 0.7);
+                                           double temperature = 0.7,
+                                           const std::vector<std::pair<std::string, std::string>>& context = {});
 bool local_server_ready(int port);  // GET /health == 200
 
 struct HttpResult {

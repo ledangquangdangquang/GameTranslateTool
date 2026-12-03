@@ -1,21 +1,74 @@
 #include "downloader.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #include <dxgi.h>
 #include <winhttp.h>
+#else
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <array>
+#include <chrono>
+#include <thread>
+extern char** environ;
+#endif
 
 #include <cstdio>
 
 #include "json.h"
+#include "platform.h"
 #include "translate.h"
 
 namespace {
+
+#ifndef _WIN32
+// Run a command, capture stdout. Returns the process exit code (or -1).
+int run_capture(const std::vector<std::string>& argv, std::string& out) {
+    std::string cmd;
+    for (size_t i = 0; i < argv.size(); i++) {
+        if (i) cmd += ' ';
+        cmd += '\'';
+        for (char c : argv[i]) { if (c == '\'') cmd += "'\\''"; else cmd += c; }
+        cmd += '\'';
+    }
+    out.clear();
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return -1;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+    int st = pclose(p);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+#endif
 
 // Pinned, tested versions: newer builds are not picked up silently.
 const char* kModelRepo = "tencent/Hy-MT2-1.8B-GGUF";
 const char* kLlamaTag = "b11960";
 
+#ifdef _WIN32
+#define SERVER_EXE "llama-server.exe"
+#else
+#define SERVER_EXE "llama-server"
+#endif
+
+// Find the llama-server binary anywhere under `dir` (zip layout varies by OS).
+fs::path find_server(const fs::path& dir) {
+    std::error_code ec;
+    fs::path direct = dir / SERVER_EXE;
+    if (fs::exists(direct, ec)) return direct;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->path().filename() == SERVER_EXE) return it->path();
+    }
+    return {};
+}
+
+#ifdef _WIN32
 std::string narrow(const std::wstring& w) {
     if (w.empty()) return "";
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -170,8 +223,113 @@ bool extract_zip(const fs::path& zip, const fs::path& dir, const DlLog& log) {
     return code == 0;
 }
 
+#else  // ------------------------------------------------------------ POSIX
+
+HttpResult get_url(const std::string& url) {
+    HttpResult r;
+    std::string out;
+    int code = run_capture({"curl", "-sS", "-L", "--max-time", "30", "-A",
+                            "Mozilla/5.0 unitytl", "-w", "\n%{http_code}", url}, out);
+    if (code != 0) return r;
+    size_t nl = out.find_last_of('\n');
+    if (nl == std::string::npos) return r;
+    r.status = atoi(out.c_str() + nl + 1);
+    r.body = out.substr(0, nl);
+    return r;
+}
+
+std::string human(uint64_t b) {
+    char buf[32];
+    if (b >= (1ull << 30)) snprintf(buf, sizeof buf, "%.2f GB", b / 1073741824.0);
+    else snprintf(buf, sizeof buf, "%.0f MB", b / 1048576.0);
+    return buf;
+}
+
+// Streamed GET into `part`, resuming from its current size (curl -C -).
+// Returns 1 = complete, 0 = network error (retry), -1 = stopped by user.
+int download_once(const std::string& url, const fs::path& part, uint64_t expected, std::atomic<bool>& stop,
+                  std::atomic<uint64_t>& done, uint64_t doneBase) {
+    std::error_code ec;
+    uint64_t offset = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
+    if (expected && offset == expected) return 1;
+    if (expected && offset > expected) { fs::remove(part, ec); offset = 0; }
+
+    std::string ps = pathstr(part);
+    std::vector<std::string> args = {"curl", "-sS", "-L", "--fail", "-C", "-",
+                                     "-A", "Mozilla/5.0 unitytl", "-o", ps, url};
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, "curl", nullptr, nullptr, argv.data(), environ) != 0) return 0;
+
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (stop) { kill(pid, SIGTERM); waitpid(pid, &status, 0); return -1; }
+        uint64_t sz = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
+        done = doneBase + sz;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    uint64_t sz = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
+    done = doneBase + sz;
+    if (code != 0) return 0;
+    if (expected && sz != expected) return 0;
+    return 1;
+}
+
+std::string sha256_file(const fs::path& p) {
+    FILE* f = plat::fopen_path(p, "rb");
+    if (!f) return "";
+    plat::Sha256 sh;
+    std::vector<unsigned char> buf(4 << 20);
+    size_t n;
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) sh.update(buf.data(), n);
+    fclose(f);
+    unsigned char dig[32];
+    sh.finish(dig);
+    return plat::to_hex(dig, 32);
+}
+
+bool extract_zip(const fs::path& zip, const fs::path& dir, const DlLog& log) {
+    std::string name = pathstr(zip.filename());
+    std::string out;
+    int code;
+    if (name.size() > 7 && (name.rfind(".tar.gz") == name.size() - 7 ||
+                            (name.size() > 4 && name.rfind(".tgz") == name.size() - 4)))
+        code = run_capture({"tar", "-xzf", pathstr(zip), "-C", pathstr(dir)}, out);
+    else
+        code = run_capture({"unzip", "-o", "-q", pathstr(zip), "-d", pathstr(dir)}, out);
+    if (code != 0) log("  ! giai nen loi (tra ve " + std::to_string(code) + "): " + out);
+    return code == 0;
+}
+
+#endif
+
 }  // namespace
 
+#ifndef _WIN32
+GpuInfo detect_gpu() {
+    GpuInfo g;
+    std::string out;
+    if (run_capture({"nvidia-smi", "--query-gpu=name,memory.total,driver_version",
+                     "--format=csv,noheader,nounits"}, out) != 0)
+        return g;
+    // first line: "NVIDIA GeForce RTX 3060, 12288, 581.95"
+    std::string line = out.substr(0, out.find('\n'));
+    auto comma1 = line.find(',');
+    if (comma1 == std::string::npos) return g;
+    auto comma2 = line.find(',', comma1 + 1);
+    g.nvidia = true;
+    g.name = line.substr(0, comma1);
+    g.vramMB = (uint64_t)strtoull(line.c_str() + comma1 + 1, nullptr, 10);
+    if (comma2 != std::string::npos) g.driver = atof(line.c_str() + comma2 + 1);
+    return g;
+}
+#else
 GpuInfo detect_gpu() {
     GpuInfo g;
     IDXGIFactory1* f = nullptr;
@@ -198,6 +356,7 @@ GpuInfo detect_gpu() {
     f->Release();
     return g;
 }
+#endif
 
 DlPlan make_plan(const fs::path& root) {
     DlPlan plan;
@@ -212,6 +371,7 @@ DlPlan make_plan(const fs::path& root) {
     // ---- llama.cpp build
     std::vector<std::string> assets;
     std::string backend;
+#ifdef _WIN32
     if (g.nvidia && g.driver >= 580) {
         backend = "CUDA 13.4";
         assets = {std::string("llama-") + kLlamaTag + "-bin-win-cuda-13.4-x64.zip", "cudart-llama-bin-win-cuda-13.4-x64.zip"};
@@ -222,11 +382,28 @@ DlPlan make_plan(const fs::path& root) {
         backend = "Vulkan";
         assets = {std::string("llama-") + kLlamaTag + "-bin-win-vulkan-x64.zip"};
     }
+#else
+    // llama.cpp publishes prebuilt Linux (ubuntu-x64) binaries as .tar.gz archives.
+    std::string T = kLlamaTag;
+    if (g.nvidia && g.driver >= 580) {
+        backend = "CUDA 13.4";
+        assets = {"llama-" + T + "-bin-ubuntu-cuda-13.4-x64.tar.gz", "cudart-llama-" + T + "-bin-ubuntu-cuda-13.4-x64.tar.gz"};
+    } else if (g.nvidia && g.driver >= 525) {
+        backend = "CUDA 12.8";
+        assets = {"llama-" + T + "-bin-ubuntu-cuda-12.8-x64.tar.gz", "cudart-llama-" + T + "-bin-ubuntu-cuda-12.8-x64.tar.gz"};
+    } else if (g.nvidia) {
+        backend = "Vulkan";
+        assets = {"llama-" + T + "-bin-ubuntu-vulkan-x64.tar.gz"};
+    } else {
+        backend = "CPU";
+        assets = {"llama-" + T + "-bin-ubuntu-x64.tar.gz"};
+    }
+#endif
     plan.note = "Card: " + (g.name.empty() ? std::string("khong ro") : g.name) + ", " + std::to_string(g.vramMB) +
                 " MB VRAM" + (g.nvidia ? ", driver " + std::to_string(g.driver).substr(0, 6) : "") + " -> model " + quant +
                 ", llama.cpp " + backend + ".";
 
-    bool haveServer = fs::exists(root / "llama.cpp" / "llama-server.exe", ec);
+    bool haveServer = fs::exists(root / "llama.cpp" / SERVER_EXE, ec);
 
     // ---- model metadata from Hugging Face (size + LFS sha256)
     HttpResult hf = get_url(std::string("https://huggingface.co/api/models/") + kModelRepo + "/tree/main?expand=true");
@@ -303,7 +480,11 @@ bool run_plan(const DlPlan& plan, std::atomic<bool>& stop, std::atomic<uint64_t>
             for (int attempt = 0; attempt < 6 && r == 0; attempt++) {
                 if (attempt) {
                     log("  mat ket noi, thu tai tiep (lan " + std::to_string(attempt + 1) + ")...");
+#ifdef _WIN32
                     Sleep(2000 * attempt);
+#else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2000 * attempt));
+#endif
                 }
                 r = download_once(it.url, part, it.size, stop, done, base);
             }
@@ -340,11 +521,14 @@ bool run_plan(const DlPlan& plan, std::atomic<bool>& stop, std::atomic<uint64_t>
         base += it.size;
         done = base;
     }
-    serverExe = plan.root / "llama.cpp" / "llama-server.exe";
-    if (!fs::exists(serverExe, ec)) {
-        log("  ! khong thay llama-server.exe sau khi giai nen.");
+    serverExe = find_server(plan.root / "llama.cpp");
+    if (serverExe.empty()) {
+        log("  ! khong thay " SERVER_EXE " sau khi giai nen.");
         return false;
     }
+#ifndef _WIN32
+    chmod(pathstr(serverExe).c_str(), 0755);
+#endif
     if (model.empty()) {
         for (auto& f : fs::directory_iterator(plan.root / "models", ec))
             if (f.path().extension() == ".gguf") { model = f.path(); break; }

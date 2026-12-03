@@ -1,12 +1,14 @@
 #include "godot.h"
 
-#include <windows.h>
-#include <bcrypt.h>
 #include <zlib.h>
 
 #include <cstdio>
 
+#include "platform.h"
 #include "zstd.h"
+
+using plat::fseek64;
+using plat::ftell64;
 
 namespace {
 
@@ -17,16 +19,16 @@ const uint32_t kFileEncrypted = 1;
 struct File {
     FILE* f = nullptr;
     fs::path p;
-    File(const fs::path& path, const wchar_t* mode) : p(path) {
-        f = _wfopen(path.wstring().c_str(), mode);
+    File(const fs::path& path, const char* mode) : p(path) {
+        f = plat::fopen_path(path, mode);
         if (!f) throw std::runtime_error("khong mo duoc file: " + pathstr(path));
     }
     ~File() { if (f) fclose(f); }
-    void seek(uint64_t at) { _fseeki64(f, (long long)at, SEEK_SET); }
-    uint64_t tell() { return (uint64_t)_ftelli64(f); }
+    void seek(uint64_t at) { fseek64(f, (long long)at, SEEK_SET); }
+    uint64_t tell() { return (uint64_t)ftell64(f); }
     uint64_t size() {
         uint64_t at = tell();
-        _fseeki64(f, 0, SEEK_END);
+        fseek64(f, 0, SEEK_END);
         uint64_t n = tell();
         seek(at);
         return n;
@@ -49,20 +51,11 @@ struct File {
 }  // namespace
 
 void md5_digest(const uint8_t* p, size_t n, uint8_t out[16]) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    std::memset(out, 0, 16);
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) != 0) return;
-    if (BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
-        BCryptHashData(h, (PUCHAR)p, (ULONG)n, 0);
-        BCryptFinishHash(h, out, 16, 0);
-        BCryptDestroyHash(h);
-    }
-    BCryptCloseAlgorithmProvider(alg, 0);
+    plat::md5(p, n, out);
 }
 
 bool Pck::is_pck(const fs::path& p) {
-    FILE* f = _wfopen(p.wstring().c_str(), L"rb");
+    FILE* f = plat::fopen_path(p, "rb");
     if (!f) return false;
     uint8_t b[4] = {};
     bool ok = fread(b, 1, 4, f) == 4 && (b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24) == kMagic;
@@ -71,7 +64,7 @@ bool Pck::is_pck(const fs::path& p) {
 }
 
 Pck Pck::load(const fs::path& p) {
-    File f(p, L"rb");
+    File f(p, "rb");
     Pck k;
     k.fileSize = f.size();
     if (f.u32() != kMagic) throw ParseError("khong phai file .pck cua Godot (thieu GDPC)");
@@ -116,7 +109,7 @@ const PckFile* Pck::find(const std::string& path) const {
 
 Bytes Pck::read(const fs::path& p, const PckFile& e) const {
     if (e.flags & kFileEncrypted) throw ParseError("file ma hoa trong .pck: " + e.path);
-    File f(p, L"rb");
+    File f(p, "rb");
     f.seek(e.offset);
     Bytes b((size_t)e.size);
     f.get(b.data(), b.size());
@@ -309,7 +302,7 @@ void pck_write(const fs::path& in, const Pck& pck, const std::map<std::string, B
     tmp += ".tmp";
     fs::copy_file(in, tmp, fs::copy_options::overwrite_existing);
     try {
-        File f(tmp, L"r+b");
+        File f(tmp, "r+b");
         uint64_t end = f.size();
         if (end != pck.fileSize) throw ParseError("file .pck goc da thay doi kich thuoc");
         for (auto& [e, data] : todo) {

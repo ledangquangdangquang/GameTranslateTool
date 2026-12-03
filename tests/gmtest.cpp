@@ -2,9 +2,12 @@
 //   gmtest ini <translations.ini>                      -> sections + english count, apply(no-op) round trip
 //   gmtest font <data.win> <out.win> [family] [text] [pixel family] -> patch the Latin fonts, write a copy
 //   gmtest page <data.win> <index> <out.raw>           -> decode one texture page (u32 w, u32 h, BGRA)
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdio>
+#include <map>
 
 #include "../src/gamemaker.h"
 
@@ -47,7 +50,9 @@ int main(int argc, char** argv) {
         uint32_t e = u32(txtr + 4 + 4 * std::stoul(argv[3]));
         int w = 0, h = 0;
         std::vector<uint8_t> px;
+#ifdef _WIN32
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
         bool ok = gm_decode_texture(&d[u32(e + 24)], u32(e + 8), w, h, px);
         printf("decode=%d %dx%d\n", ok, w, h);
         Bytes out(8);

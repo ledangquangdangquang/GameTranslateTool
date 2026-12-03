@@ -2,13 +2,15 @@
 
 #include <cstdio>
 
+#include "platform.h"
+
 Bytes read_file(const fs::path& p) {
-    FILE* f = _wfopen(p.wstring().c_str(), L"rb");
+    FILE* f = plat::fopen_path(p, "rb");
     if (!f) throw std::runtime_error("khong mo duoc file: " + pathstr(p));
     Bytes b;
-    _fseeki64(f, 0, SEEK_END);
-    long long n = _ftelli64(f);
-    _fseeki64(f, 0, SEEK_SET);
+    plat::fseek64(f, 0, SEEK_END);
+    long long n = plat::ftell64(f);
+    plat::fseek64(f, 0, SEEK_SET);
     b.resize((size_t)n);
     if (n && fread(b.data(), 1, (size_t)n, f) != (size_t)n) {
         fclose(f);
@@ -21,7 +23,7 @@ Bytes read_file(const fs::path& p) {
 void write_file(const fs::path& p, const Bytes& data) {
     fs::path tmp = p;
     tmp += ".tmp";
-    FILE* f = _wfopen(tmp.wstring().c_str(), L"wb");
+    FILE* f = plat::fopen_path(tmp, "wb");
     if (!f) throw std::runtime_error("khong ghi duoc file: " + pathstr(tmp));
     if (!data.empty() && fwrite(data.data(), 1, data.size(), f) != data.size()) {
         fclose(f);
