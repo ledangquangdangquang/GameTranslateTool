@@ -11,7 +11,8 @@ share one `Project` core:
 - `unitytl` — Windows GUI (Dear ImGui + DirectX 11), `src/gui.cpp`. **Windows-only build.**
 - `unitytl-cli` — command line, `src/cli.cpp`. Both Windows and Linux.
 - `unitytl-web` — web GUI (HTTP server + embedded HTML page), `src/webgui.cpp` + `src/webgui_html.cpp`.
-  **Linux/POSIX-only build.**
+  **Cross-platform** (Winsock + `CreateProcessW` on Windows, POSIX sockets + `posix_spawn` elsewhere).
+  Built by both `make` (Linux) and `CMakeLists.txt` (Windows, links `ws2_32`, normal `main()` so no `-municode`).
 
 ## Build
 
@@ -28,7 +29,7 @@ make clean
   changing a signature in a header, `make clean` then rebuild.
 
 ### Windows (GUI + CLI)
-`build.bat` (needs MinGW + CMake via scoop) → `dist/unitytl.exe`, `dist/unitytl-cli.exe`.
+`build.bat` (needs MinGW + CMake via scoop) → `dist/unitytl.exe`, `dist/unitytl-cli.exe`, `dist/unitytl-web.exe`.
 Do not delete `CMakeLists.txt`/`build.bat`; they are the Windows build path.
 
 ## Source layout (`src/`)
@@ -101,7 +102,8 @@ GDI→stbtt mapping: GDI `-em` ≈ `stbtt_ScaleForMappingEmToPixels(em)`; `gmptG
 
 ## Web API (`webgui.cpp`)
 
-Pure POSIX-socket HTTP server, **one thread per connection** (detached). The HTML page is embedded in
+Cross-platform HTTP server (Winsock on Windows via `sock_t`/`CLOSESOCK`/`SOCK_SEND_FLAGS` macros, POSIX
+sockets elsewhere), **one thread per connection** (detached). The HTML page is embedded in
 `webgui_html.cpp` (the `kIndexHtml` string). Heavy work (translate/download) runs on a **background
 thread** via `WebApp::run()`; the front-end polls `/api/state` + `/api/log`.
 

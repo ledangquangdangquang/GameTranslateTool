@@ -132,22 +132,24 @@ Trong GUI, nút **"Dò file tìm chữ (probe)"** tự hiện ở cột trái kh
 
 ## Build
 
-### Windows (GUI + CLI)
+### Windows (GUI + CLI + web)
 
-Cần MinGW và CMake (`scoop install mingw cmake`), rồi chạy `build.bat`. File `.exe` sẽ nằm trong `dist\`.
-Build lại sau khi sửa code: `cmake --build build\cm -j 8`.
+Cần MinGW và CMake (`scoop install mingw cmake`), rồi chạy `build.bat`. File `.exe` sẽ nằm trong `dist\`:
+`unitytl.exe` (GUI DirectX), `unitytl-cli.exe`, và `unitytl-web.exe` (GUI web). Build lại sau khi sửa
+code: `cmake --build build\cm -j 8`.
 
-### Linux (chỉ CLI)
+### Linux (CLI + web)
 
 Cần `g++` (C++17) và header zlib (`zlib1g-dev`). Chạy `./build.sh` (hay `make -j`). Tạo ra:
 
 - `dist/unitytl-cli` — công cụ dòng lệnh (`scan|translate|inject|restore|log|probe`).
 - `dist/unitytl-web` — **giao diện web**: chạy rồi mở trình duyệt tới `http://127.0.0.1:8750`.
 
-Giao diện cửa sổ gốc dùng DirectX 11 (Windows). Trên Linux thay bằng **GUI web**: một HTTP server
-nhỏ (socket POSIX, không phụ thuộc thư viện ngoài) phục vụ trang HTML + gọi cùng engine `Project`
-như bản CLI. Đủ tính năng: mở game, quét, dịch (Google / model local), sửa tay từng dòng, ghi vào
-game, khôi phục, xem log, tải model + bật/tắt llama-server, vá font.
+**GUI web chạy cả Windows lẫn Linux**: một HTTP server nhỏ (Winsock trên Windows, socket POSIX nơi khác,
+không phụ thuộc thư viện ngoài) phục vụ trang HTML + gọi cùng engine `Project` như bản CLI. Đủ tính năng:
+mở game, quét, dịch (Google / model local + ngữ cảnh), soát QA, đồng nhất, tìm/thay, xuất/nhập CSV, sửa
+tay từng dòng, ghi vào game, khôi phục, xem log, tải model + bật/tắt llama-server, vá font. GUI cửa sổ
+DirectX 11 thì chỉ có trên Windows (`unitytl.exe`).
 
 ```sh
 ./dist/unitytl-web          # cổng 8750
@@ -189,7 +191,7 @@ Mã nguồn trong `src/`:
 | `translate` | Google Translate + model local, bảo vệ tag, bảng thuật ngữ |
 | `project` | Quét, lưu tiến độ, ghi vào game, khôi phục — điều phối chung cho cả 4 engine |
 | `gui`, `cli` | Giao diện cửa sổ (Windows) và dòng lệnh |
-| `webgui`, `webgui_html` | GUI web cho Linux: HTTP server + trang HTML/JS nhúng sẵn, gọi cùng engine `Project` |
+| `webgui`, `webgui_html` | GUI web (Windows & Linux): HTTP server + trang HTML/JS nhúng sẵn, gọi cùng engine `Project` |
 | `platform`, `fontsys`, `stb_impl` | Lớp đệm cho bản Linux: I/O + UTF + crypto, dò/đọc font hệ thống, và các thư viện stb |
 
 Chạy `tests/selftest.cpp` trên file game thật để kiểm tra mọi file đọc rồi ghi lại đều ra đúng byte gốc.

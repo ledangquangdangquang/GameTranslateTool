@@ -4,64 +4,110 @@ const char* kIndexHtml = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>UnityTL - Việt hóa game</title>
+<title>UnityTL — Việt hóa game</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  :root{--bg:#1e1f26;--panel:#272a33;--panel2:#2f333e;--line:#3b4150;--fg:#e6e8ee;--mut:#9aa3b2;
-        --acc:#4f8cff;--ok:#3ad07a;--warn:#ffb648;--err:#ff6b6b;}
+  /* ---- Paper Dashboard: warm, analog, flat ---- */
+  :root{
+    --desk:#E7DCC6; --paper:#F0E6D3; --paper2:#E9DEC6; --field:#F7EFDC;
+    --ink:#2C2416; --mut:#8C7F64; --line:#C4B59A; --line2:#D8CBB0;
+    --amber:#D4A528; --amber-soft:#E7CC7A;
+    --ok:#6E7F2E; --warn:#C08A1E; --err:#B04A2B;
+  }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
-  h1{font-size:16px;margin:0}
-  header{display:flex;gap:10px;align-items:center;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
-  header .badge{font-size:12px;color:var(--mut)}
+  html{background:var(--paper)}
+  body{margin:0;width:100%;min-height:100vh;background:var(--paper);color:var(--ink);
+       font:14px/1.5 'Space Mono','IBM Plex Mono',ui-monospace,Consolas,monospace;}
+  /* subtle paper grain over everything */
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;opacity:.045;mix-blend-mode:multiply;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");}
+  h1{font-size:19px;margin:0;font-weight:700;letter-spacing:.06em}
+  header{display:flex;gap:12px;align-items:center;padding:16px 22px;border-bottom:2px solid var(--line)}
+  header .logo{color:var(--ink)}
+  header .badge{font-size:11px;color:var(--mut);letter-spacing:.14em;text-transform:uppercase}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  main{display:grid;grid-template-columns:380px 1fr;gap:12px;padding:12px}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
-  .panel h2{font-size:13px;color:var(--mut);margin:0 0 8px;text-transform:uppercase;letter-spacing:.04em}
-  input,select,textarea,button{font:inherit;color:var(--fg)}
-  input[type=text],input[type=number],select,textarea{background:var(--panel2);border:1px solid var(--line);
-        border-radius:6px;padding:6px 8px;width:100%}
+  main{display:grid;grid-template-columns:380px 1fr;gap:20px;padding:20px 22px}
+  .panel{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:16px}
+  .panel h2{font-size:11px;color:var(--mut);margin:0 0 12px;text-transform:uppercase;letter-spacing:.2em;
+            padding-bottom:8px;border-bottom:1px solid var(--line2)}
+  label{display:block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut)}
+  input,select,textarea,button{font:inherit;color:var(--ink)}
+  input[type=text],input[type=number],select,textarea{background:var(--field);border:1px solid var(--line);
+        border-radius:5px;padding:7px 9px;width:100%}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--amber)}
   textarea{resize:vertical}
-  button{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:7px 10px;cursor:pointer}
-  button:hover{border-color:var(--acc)}
-  button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
-  button.danger{border-color:var(--err);color:var(--err)}
-  button:disabled{opacity:.45;cursor:not-allowed}
+  button{background:var(--paper2);border:1px solid var(--line);border-radius:5px;padding:8px 12px;cursor:pointer;
+          letter-spacing:.04em;transition:border-color .12s,background .12s}
+  button:hover{border-color:var(--amber);background:#EFE3C7}
+  button.primary{background:var(--amber);border-color:#B98C1C;color:#2C2416;font-weight:700}
+  button.primary:hover{background:#E3B738}
+  button.danger{border-color:var(--err);color:var(--err);background:transparent}
+  button:disabled{opacity:.4;cursor:not-allowed;filter:grayscale(.3)}
   .full{width:100%}
-  .stack>*{margin-bottom:8px}
+  .stack>*{margin-bottom:10px}
   .stack>*:last-child{margin-bottom:0}
   .mut{color:var(--mut)}
   .ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
-  table{width:100%;border-collapse:collapse}
-  th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-  th{position:sticky;top:0;background:var(--panel);color:var(--mut);font-weight:600;font-size:12px}
-  tr:hover td{background:var(--panel2)}
-  .tbl-wrap{max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
-  td.en,td.vi{white-space:pre-wrap;max-width:420px;overflow-wrap:anywhere}
-  td.key{color:var(--mut);font-size:12px;max-width:170px;overflow-wrap:anywhere}
-  .vi-edit{width:100%;min-height:28px}
-  #log{background:#14151a;border:1px solid var(--line);border-radius:8px;padding:8px;height:150px;overflow:auto;
-       font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap}
-  .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}
-  .src{border:1px solid var(--line);border-radius:6px;padding:6px 8px;margin-bottom:6px}
-  .progress{height:6px;background:var(--panel2);border-radius:3px;overflow:hidden}
-  .progress>div{height:100%;background:var(--acc);width:0}
+  table{width:100%;border-collapse:collapse;table-layout:fixed}
+  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line2);vertical-align:top}
+  th{position:sticky;top:0;background:var(--paper);color:var(--mut);font-weight:600;font-size:10px;
+     text-transform:uppercase;letter-spacing:.14em;border-bottom:1px solid var(--line)}
+  /* Key fixed; Bản gốc & Bản dịch chia đôi phần còn lại (bằng nhau) */
+  th:nth-child(1){width:200px}
+  th:nth-child(2),th:nth-child(3){width:calc((100% - 200px) / 2)}
+  tr:hover td{background:#EBDFC5}
+  .tbl-wrap{max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  td.en,td.vi{white-space:pre-wrap;overflow-wrap:anywhere}
+  td.key{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+  .vi-edit{width:100%;min-height:28px;background:var(--field)}
+  #log{background:var(--paper2);border:1px solid var(--line);border-radius:8px;padding:10px;height:150px;overflow:auto;
+       font:12px/1.5 'IBM Plex Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;color:#4A3F2A}
+  .pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:10px;border:1px solid var(--line);
+        text-transform:uppercase;letter-spacing:.1em;background:var(--field)}
+  .pill.ok{color:var(--ok);border-color:var(--ok)}
+  .pill.warn{color:var(--warn);border-color:var(--warn)}
+  .pill.err{color:var(--err);border-color:var(--err)}
+  .src{border:1px solid var(--line2);border-radius:6px;padding:8px 10px;margin-bottom:8px;background:var(--field)}
+  .progress{height:8px;background:#DACBA8;border-radius:5px;overflow:hidden;border:1px solid var(--line2)}
+  .progress>div{height:100%;background:var(--amber);width:0;transition:width .3s}
   .grow{flex:1}
-  details summary{cursor:pointer;color:var(--mut)}
-  .hint{font-size:12px;color:var(--mut)}
-  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:center;justify-content:center}
-  .modal{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;max-width:520px;width:90%}
+  details summary{cursor:pointer;color:var(--mut);text-transform:uppercase;letter-spacing:.1em;font-size:11px}
+  .hint{font-size:12px;color:var(--mut);line-height:1.45}
+  .modal-bg{position:fixed;inset:0;background:rgba(44,36,22,.45);display:none;align-items:center;justify-content:center;z-index:50}
+  .modal{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:20px;max-width:560px;width:90%;
+         box-shadow:0 2px 0 var(--line)}
+  ::-webkit-scrollbar{width:11px;height:11px}
+  ::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px;border:3px solid var(--paper)}
+  ::-webkit-scrollbar-track{background:transparent}
+  /* ---- compact widget mode (~400px, one column) ---- */
+  body.compact main{display:none}
+  #compactView{display:none;max-width:400px;margin:26px auto;padding:22px}
+  body.compact #compactView{display:block}
+  .big{font-size:34px;font-weight:700;letter-spacing:.02em;line-height:1.1}
+  .big small{font-size:14px;color:var(--mut);font-weight:400}
+  .cw-rule{border:0;border-top:1px solid var(--line2);margin:16px 0}
+  .cw-stat{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;padding:3px 0}
+  .cw-stat b{font-size:16px}
+  .cw-actions{display:flex;flex-direction:column;gap:8px}
 </style>
 </head>
 <body>
 <header>
+  <svg class="logo" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 5c3-1 5.5-1 8 1 2.5-2 5-2 8-1v13c-3-1-5.5-1-8 1-2.5-2-5-2-8-1z"/>
+    <path d="M12 7v12"/>
+  </svg>
   <h1>UnityTL</h1>
   <span class="badge">Việt hóa game — không mod/hook</span>
   <span id="jobBadge" class="badge"></span>
   <div class="grow"></div>
   <span id="engineBadge" class="badge"></span>
+  <button id="compactBtn" onclick="toggleCompact()" style="padding:5px 10px">Gọn</button>
 </header>
 
-<div class="row" style="padding:0 14px 10px;gap:8px">
+<div class="row" style="padding:16px 22px 4px;gap:8px">
   <input type="text" id="path" placeholder="Đường dẫn thư mục game (Unity / GameMaker / Godot / Ren'Py / Unreal)" class="grow"
          onkeydown="if(event.key==='Enter'){event.preventDefault();openGame();}">
   <button class="primary" onclick="openGame()">Mở game</button>
@@ -195,6 +241,8 @@ const char* kIndexHtml = R"HTML(<!doctype html>
     </div>
   </div>
 </main>
+
+<div id="compactView" class="panel"></div>
 
 <div class="modal-bg" id="modalBg"><div class="modal"><div id="modalText"></div>
   <div class="row" style="margin-top:12px;justify-content:flex-end">
@@ -406,6 +454,55 @@ async function openGlossary(){
   $('modalOk').onclick=()=>{ api('/api/glossary',{text:ta.value}).then(()=>closeModal()); };
 }
 
+// ---- compact widget (one-column ~400px dashboard) ----
+let compact=false, qa=null, qaFor=-1;
+function toggleCompact(){
+  compact=!compact; document.body.classList.toggle('compact',compact);
+  $('compactBtn').textContent=compact?'Đầy đủ':'Gọn';
+  if(compact){ qaFor=-1; ensureQa(); renderCompact(); }
+}
+async function ensureQa(force){
+  if(!S.opened){ qa=null; return; }
+  if(force) qaFor=-1;
+  if(qaFor===S.translated && qa) return;
+  qaFor=S.translated; qa=await api('/api/qa'); if(compact) renderCompact();
+}
+function renderCompact(){
+  const el=$('compactView'); if(!el) return;
+  if(document.activeElement===$('cpath')) return;  // don't clobber typing
+  const s=S; const esc=v=>(v||'').replace(/"/g,'&quot;');
+  let h=`<label>Thư mục game</label>
+    <div class="row" style="gap:8px;margin:6px 0 2px">
+      <input type="text" id="cpath" class="grow" placeholder="Đường dẫn game..." value="${esc(s.path)}"
+        onkeydown="if(event.key==='Enter'){$('path').value=this.value;openGame();}">
+      <button class="primary" onclick="$('path').value=$('cpath').value;openGame()">Mở</button>
+    </div>`;
+  if(!s.opened){ el.innerHTML=h+`<hr class="cw-rule"><div class="hint">Nhập đường dẫn rồi bấm Mở để bắt đầu.</div>`; return; }
+  const tot=s.entryCount||0, tr=s.translated||0, pct=tot?tr/tot:0;
+  const c=2*Math.PI*52, off=c*(1-pct);
+  h+=`<hr class="cw-rule"><div style="text-align:center">
+     <div class="mut" style="text-transform:uppercase;letter-spacing:.14em;font-size:11px;margin-bottom:4px">${s.name||''}</div>
+     <svg width="150" height="150" viewBox="0 0 140 140" style="display:block;margin:0 auto">
+       <circle cx="70" cy="70" r="52" fill="none" stroke="#DACBA8" stroke-width="12"/>
+       <circle cx="70" cy="70" r="52" fill="none" stroke="#D4A528" stroke-width="12" stroke-linecap="round"
+         stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" transform="rotate(-90 70 70)"/>
+       <text x="70" y="68" text-anchor="middle" font-size="28" font-weight="700" fill="#2C2416" font-family="'Space Mono',monospace">${Math.round(pct*100)}%</text>
+       <text x="70" y="88" text-anchor="middle" font-size="9" fill="#8C7F64" letter-spacing="2">ĐÃ DỊ CH</text>
+     </svg>
+     <div class="big" style="margin-top:4px">${tr} <small>/ ${tot} dòng</small></div></div>`;
+  if(s.busy){ h+=`<div class="progress" style="margin-top:14px"><div style="width:${s.total?100*s.done/s.total:0}%"></div></div>
+     <div class="hint" style="text-align:center;margin-top:6px">${s.jobName} ${s.total?s.done+'/'+s.total:''}</div>`; }
+  if(qa){ const row=(l,n,cls)=>`<div class="cw-stat"><span class="mut">${l}</span><b class="${n>0?cls:'mut'}">${n}</b></div>`;
+    h+=`<hr class="cw-rule">`+row('Lỗi tag',qa.tag,'err')+row('Nghi chưa dịch',qa.copy,'warn')+row('Dài bất thường',qa.length,'warn')+row('Không nhất quán',qa.inconsistent,'warn'); }
+  h+=`<hr class="cw-rule"><div class="hint" style="margin-bottom:8px">Engine: ${s.engine==1?('Model local — '+(s.serverReady?'đang chạy':'chưa chạy')):'Google'}</div><div class="cw-actions">`;
+  const trDis=(s.busy||(s.engine==1&&!s.serverReady))?'disabled':'';
+  h+=`<button class="primary" ${trDis} onclick="translate('untranslated')">Dịch các dòng chưa dịch</button>`;
+  h+=`<button ${s.busy?'disabled':''} onclick="post('/api/inject')">Ghi vào game</button>`;
+  h+=`<button onclick="ensureQa(true)">Cập nhật QA</button>`;
+  if(s.busy) h+=`<button class="danger" onclick="post('/api/stop')">DỪNG</button>`;
+  el.innerHTML=h+`</div>`;
+}
+
 async function refreshState(){ applyState(await api('/api/state')); }
 async function pollLog(){
   const j=await api('/api/log?since='+logNext);
@@ -421,6 +518,7 @@ async function tick(){
     lastEntryCount=s.entryCount; lastTranslated=s.translated; loadEntries();
   }
   lastBusy=s.busy;
+  if(compact){ ensureQa(); renderCompact(); }
 }
 setInterval(tick,1200);
 refreshState().then(()=>{ if(S.opened) loadEntries(0); });

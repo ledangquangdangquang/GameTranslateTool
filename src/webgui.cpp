@@ -1,6 +1,15 @@
-// UnityTL web GUI (Linux): a tiny local HTTP server that drives the same Project
-// engine as the CLI, with a browser front-end instead of Dear ImGui + DirectX 11.
+// UnityTL web GUI: a tiny local HTTP server that drives the same Project engine as
+// the CLI, with a browser front-end instead of Dear ImGui + DirectX 11. Cross-platform
+// (Winsock on Windows, POSIX sockets elsewhere).
 //   unitytl-web [port]      (default 8750; opens http://127.0.0.1:8750)
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SOCKET sock_t;
+#define CLOSESOCK closesocket
+#define SOCK_SEND_FLAGS 0
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -8,6 +17,11 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+typedef int sock_t;
+#define CLOSESOCK ::close
+#define SOCK_SEND_FLAGS MSG_NOSIGNAL
+extern char** environ;
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -26,8 +40,6 @@
 #include "platform.h"
 #include "probe.h"
 #include "project.h"
-
-extern char** environ;
 
 // ------------------------------------------------------------------ embedded front-end
 extern const char* kIndexHtml;  // defined at the bottom
@@ -50,7 +62,11 @@ struct WebApp {
     int engine = 0;
     std::string serverExe, modelPath;
     int port = 8080;
+#ifdef _WIN32
+    PROCESS_INFORMATION serverProc{};
+#else
     pid_t serverPid = 0;
+#endif
     std::atomic<bool> serverReady{false}, quitting{false};
     std::thread poller;
 
@@ -103,11 +119,12 @@ struct WebApp {
         std::error_code ec;
         for (int up = 0; up < 4 && (serverExe.empty() || modelPath.empty()); up++, base = base.parent_path()) {
             fs::path llm = base / "llm";
-            if (serverExe.empty() && fs::exists(llm / "llama.cpp" / "llama-server", ec))
-                serverExe = pathstr(llm / "llama.cpp" / "llama-server");
-            if (serverExe.empty())  // may sit under build/bin/
-                for (auto d : {llm / "llama.cpp" / "build" / "bin"})
-                    if (fs::exists(d / "llama-server", ec)) serverExe = pathstr(d / "llama-server");
+            for (const char* nm : {"llama-server", "llama-server.exe"}) {
+                if (!serverExe.empty()) break;
+                if (fs::exists(llm / "llama.cpp" / nm, ec)) serverExe = pathstr(llm / "llama.cpp" / nm);
+                else if (fs::exists(llm / "llama.cpp" / "build" / "bin" / nm, ec))
+                    serverExe = pathstr(llm / "llama.cpp" / "build" / "bin" / nm);
+            }
             if (modelPath.empty() && fs::exists(llm / "models", ec))
                 for (auto& f : fs::directory_iterator(llm / "models", ec))
                     if (f.path().extension() == ".gguf") { modelPath = pathstr(f.path()); break; }
@@ -150,6 +167,37 @@ struct WebApp {
     }
 
     // ---- llama-server process
+#ifdef _WIN32
+    bool server_running() const {
+        if (!serverProc.hProcess) return false;
+        DWORD code = 0;
+        return GetExitCodeProcess(serverProc.hProcess, &code) && code == STILL_ACTIVE;
+    }
+    void start_server() {
+        if (server_running()) return;
+        std::wstring cmd = L"\"" + u8path(serverExe).wstring() + L"\" -m \"" + u8path(modelPath).wstring() +
+                           L"\" -ngl 99 -c 4096 --host 127.0.0.1 --port " + std::to_wstring(port);
+        STARTUPINFOW si{sizeof si};
+        std::wstring dir = u8path(serverExe).parent_path().wstring();
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                            dir.c_str(), &si, &pi)) {
+            log("Khong bat duoc llama-server: kiem tra duong dan va file model .gguf.");
+            return;
+        }
+        CloseHandle(pi.hThread);
+        pi.hThread = nullptr;
+        serverProc = pi;
+        log("Dang bat model local (GPU)... doi den bao chuyen sang 'dang chay'.");
+    }
+    void stop_server() {
+        if (serverProc.hProcess) {
+            TerminateProcess(serverProc.hProcess, 0);
+            CloseHandle(serverProc.hProcess);
+            serverProc = {};
+            log("Da tat model local.");
+        }
+#else
     bool server_running() const { return serverPid > 0 && kill(serverPid, 0) == 0; }
     void start_server() {
         if (server_running()) return;
@@ -181,6 +229,7 @@ struct WebApp {
             serverPid = 0;
             log("Da tat model local.");
         }
+#endif
     }
 
     void check_download() {
@@ -462,26 +511,26 @@ static std::string query_param(const std::string& q, const std::string& key) {
     return "";
 }
 
-static void send_response(int fd, int code, const std::string& ctype, const std::string& body) {
+static void send_response(sock_t fd, int code, const std::string& ctype, const std::string& body) {
     std::string h = "HTTP/1.1 " + std::to_string(code) + " OK\r\nContent-Type: " + ctype +
                     "\r\nContent-Length: " + std::to_string(body.size()) +
                     "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     std::string out = h + body;
     for (size_t sent = 0; sent < out.size();) {
-        ssize_t n = send(fd, out.data() + sent, out.size() - sent, MSG_NOSIGNAL);
+        int n = send(fd, out.data() + sent, (int)(out.size() - sent), SOCK_SEND_FLAGS);
         if (n <= 0) break;
         sent += (size_t)n;
     }
 }
 
-static void send_json(int fd, const Json& j) { send_response(fd, 200, "application/json; charset=utf-8", j.dump()); }
+static void send_json(sock_t fd, const Json& j) { send_response(fd, 200, "application/json; charset=utf-8", j.dump()); }
 
-static bool read_request(int fd, Req& req) {
+static bool read_request(sock_t fd, Req& req) {
     std::string buf;
     char tmp[8192];
     size_t headerEnd = std::string::npos;
     while (headerEnd == std::string::npos) {
-        ssize_t n = recv(fd, tmp, sizeof tmp, 0);
+        int n = recv(fd, tmp, (int)sizeof tmp, 0);
         if (n <= 0) return false;
         buf.append(tmp, (size_t)n);
         headerEnd = buf.find("\r\n\r\n");
@@ -502,7 +551,7 @@ static bool read_request(int fd, Req& req) {
     if (clPos != std::string::npos) contentLen = (size_t)strtoul(head.c_str() + clPos + 15, nullptr, 10);
     std::string body = buf.substr(headerEnd + 4);
     while (body.size() < contentLen) {
-        ssize_t n = recv(fd, tmp, sizeof tmp, 0);
+        int n = recv(fd, tmp, (int)sizeof tmp, 0);
         if (n <= 0) break;
         body.append(tmp, (size_t)n);
     }
@@ -512,7 +561,7 @@ static bool read_request(int fd, Req& req) {
 
 static WebApp g_app;
 
-static void handle(int fd, const Req& req) {
+static void handle(sock_t fd, const Req& req) {
     WebApp& a = g_app;
     const std::string& p = req.path;
     Json in;
@@ -866,9 +915,17 @@ int main(int argc, char** argv) {
     std::setlocale(LC_CTYPE, "");
     int httpPort = argc > 1 ? atoi(argv[1]) : 8750;
 
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    wchar_t exeW[MAX_PATH];
+    DWORD wn = GetModuleFileNameW(nullptr, exeW, MAX_PATH);
+    g_app.appDir = wn > 0 ? fs::path(exeW).parent_path() : fs::current_path();
+#else
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     g_app.appDir = n > 0 ? (exe[n] = 0, fs::path(exe).parent_path()) : fs::current_path();
+#endif
     g_app.load_settings();
 
     // background poller: is the local llama-server answering /health?
@@ -879,10 +936,12 @@ int main(int argc, char** argv) {
         }
     });
 
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -896,12 +955,16 @@ int main(int argc, char** argv) {
     fflush(stdout);
 
     for (;;) {
-        int fd = accept(srv, nullptr, nullptr);
+        sock_t fd = accept(srv, nullptr, nullptr);
+#ifdef _WIN32
+        if (fd == INVALID_SOCKET) continue;
+#else
         if (fd < 0) continue;
+#endif
         std::thread([fd] {
             Req req;
             if (read_request(fd, req)) handle(fd, req);
-            close(fd);
+            CLOSESOCK(fd);
         }).detach();
     }
     return 0;

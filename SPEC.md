@@ -101,7 +101,8 @@ encrypted `.pck`.
   restore, download/start model.
 - **CLI** (`unitytl-cli`): `scan | translate [--all] [--limit N] [--local [--port]] | inject [--font]
   [--fold3] | restore | log | probe [--top N]`.
-- **Web GUI** (`unitytl-web`, Linux): local HTTP server (default `http://127.0.0.1:8750`) + embedded HTML.
+- **Web GUI** (`unitytl-web`, cross-platform — Windows & Linux): local HTTP server (default
+  `http://127.0.0.1:8750`) + embedded HTML, opened in a browser.
   Feature-equivalent to the GUI, **plus**:
   - **QA**: count & filter *tag errors / suspected-untranslated (copy of source) / abnormal length /
     inconsistent translations*.
@@ -129,4 +130,4 @@ encrypted `.pck`.
 
 LZMA-compressed bundles; very old Addressables `catalog.json`; typetree-stripped Dialogue System/StringTable
 (needs typetree generation from `Managed/*.dll`); encrypted Godot `.pck` (needs the AES key); multi-channel
-MSDF; runtime translation. The DirectX GUI has no Linux build (replaced by the web GUI).
+MSDF; runtime translation. The DirectX GUI has no Linux build (use the web GUI there).

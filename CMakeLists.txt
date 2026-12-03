@@ -31,9 +31,16 @@ target_link_libraries(unitytl PRIVATE unitytl_core imgui d3d11 d3dcompiler dxgi 
 add_executable(unitytl-cli src/cli.cpp)
 target_link_libraries(unitytl-cli PRIVATE unitytl_core)
 
+# web GUI: local HTTP server + browser front-end (same core as the CLI). Opened at
+# http://127.0.0.1:8750. Uses Winsock on Windows.
+add_executable(unitytl-web src/webgui.cpp src/webgui_html.cpp)
+target_link_libraries(unitytl-web PRIVATE unitytl_core ws2_32)
+
 if(MINGW)
   # single portable .exe: no libstdc++/winpthread DLLs needed next to it
   foreach(t unitytl unitytl-cli)
     target_link_options(${t} PRIVATE -static -municode)
   endforeach()
+  # the web tool uses a normal main(), so no -municode (that would force wmain)
+  target_link_options(unitytl-web PRIVATE -static)
 endif()
