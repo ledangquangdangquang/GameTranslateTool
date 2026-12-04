@@ -97,18 +97,22 @@ encrypted `.pck`.
 
 ## 7. Front-ends
 
-- **Windows GUI** (`unitytl`): Dear ImGui + DirectX 11. Source list, editable text table, translate/write/
-  restore, download/start model.
+- **Windows GUI** (`unitytl`): Dear ImGui + DirectX 11. Native folder/CSV pickers.
 - **CLI** (`unitytl-cli`): `scan | translate [--all] [--limit N] [--local [--port]] | inject [--font]
   [--fold3] | restore | log | probe [--top N]`.
 - **Web GUI** (`unitytl-web`, cross-platform — Windows & Linux): local HTTP server (default
-  `http://127.0.0.1:8750`) + embedded HTML, opened in a browser.
-  Feature-equivalent to the GUI, **plus**:
+  `http://127.0.0.1:8750`) + embedded HTML, opened in a browser. Adds an in-page glossary editor and a
+  compact dashboard mode.
+
+Both GUIs share the same feature set (logic lives in `Project`, so they can't drift): source list,
+editable text table, translate (untranslated / all / filtered rows), context toggle, write/restore,
+GameMaker font options (incl. `gmFold3`), Unreal Culture=vi, download/start model (plan shows source, size,
+free disk), reopen last game on start, and the review tools:
   - **QA**: count & filter *tag errors / suspected-untranslated (copy of source) / abnormal length /
     inconsistent translations*.
   - **Unify**: group identical source strings translated differently → pick one to apply to the whole group.
   - **Find/Replace** across translations in bulk (with preview, optionally limited to filtered rows).
-  - **Export/Import CSV** (`id,key,en,vi`, re-matched by `id`) for collaboration/offline review.
+  - **Export/Import CSV** (`id,key,en,vi`, re-matched by `id`, BOM tolerated) for collaboration/offline review.
 
 ## 8. Data model
 

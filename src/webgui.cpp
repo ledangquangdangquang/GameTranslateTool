@@ -31,10 +31,8 @@ extern char** environ;
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
-#include "csv.h"
 #include "downloader.h"
 #include "json.h"
 #include "platform.h"
@@ -107,7 +105,7 @@ struct WebApp {
             try {
                 fn();
             } catch (const std::exception& e) {
-                log(std::string("LOI: ") + e.what());
+                log(std::string("LỖI: ") + e.what());
             }
             busy = false;
         });
@@ -182,20 +180,20 @@ struct WebApp {
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                             dir.c_str(), &si, &pi)) {
-            log("Khong bat duoc llama-server: kiem tra duong dan va file model .gguf.");
+            log("Không bật được llama-server: kiểm tra đường dẫn llama-server và file model .gguf.");
             return;
         }
         CloseHandle(pi.hThread);
         pi.hThread = nullptr;
         serverProc = pi;
-        log("Dang bat model local (GPU)... doi den bao chuyen sang 'dang chay'.");
+        log("Đang bật model local (GPU)... đợi đèn báo chuyển sang 'đang chạy'.");
     }
     void stop_server() {
         if (serverProc.hProcess) {
             TerminateProcess(serverProc.hProcess, 0);
             CloseHandle(serverProc.hProcess);
             serverProc = {};
-            log("Da tat model local.");
+            log("Đã tắt model local.");
         }
 #else
     bool server_running() const { return serverPid > 0 && kill(serverPid, 0) == 0; }
@@ -215,11 +213,11 @@ struct WebApp {
         int rc = posix_spawnp(&pid, se.c_str(), &fa, nullptr, argv.data(), environ);
         posix_spawn_file_actions_destroy(&fa);
         if (rc != 0) {
-            log("Khong bat duoc llama-server: kiem tra duong dan va file model .gguf.");
+            log("Không bật được llama-server: kiểm tra đường dẫn llama-server và file model .gguf.");
             return;
         }
         serverPid = pid;
-        log("Dang bat model local (GPU)... doi den bao chuyen sang 'dang chay'.");
+        log("Đang bật model local (GPU)... đợi đèn báo chuyển sang 'đang chạy'.");
     }
     void stop_server() {
         if (serverPid > 0) {
@@ -227,7 +225,7 @@ struct WebApp {
             int st;
             waitpid(serverPid, &st, 0);
             serverPid = 0;
-            log("Da tat model local.");
+            log("Đã tắt model local.");
         }
 #endif
     }
@@ -235,8 +233,8 @@ struct WebApp {
     void check_download() {
         fs::path root = download_root();
         planReady = false;
-        run("Kiem tra", [this, root] {
-            log("Dang kiem tra card do hoa va thong tin model (Hugging Face, GitHub)...");
+        run("Kiểm tra", [this, root] {
+            log("Đang kiểm tra card đồ họa và thông tin model (Hugging Face, GitHub)...");
             plan = make_plan(root);
             planReady = true;
         });
@@ -244,7 +242,7 @@ struct WebApp {
     void start_download() {
         dlDone = 0;
         dlTotal = plan.total();
-        run("Tai", [this] {
+        run("Tải", [this] {
             fs::path srv, mdl;
             if (run_plan(plan, stop, dlDone, dlTotal, logger(), srv, mdl)) {
                 std::lock_guard<std::mutex> lk(pendingMu);
@@ -266,101 +264,18 @@ struct WebApp {
         opened = true;
         path = p;
         save_settings();
-        log("Mo game: " + proj.name() + " (" + pathstr(proj.dataDir) + ")");
+        log("Mở game: " + proj.name() + " (" + pathstr(proj.dataDir) + ")");
         if (proj.sources.empty())
-            run("Quet", [this] { proj.scan(logger()); });
+            run("Quét", [this] { proj.scan(logger()); });
         else
-            log("Da nap tien do cu: " + std::to_string(proj.translated_count()) + "/" +
-                std::to_string(proj.entries.size()) + " dong da dich.");
+            log("Đã nạp tiến độ cũ: " + std::to_string(proj.translated_count()) + "/" +
+                std::to_string(proj.entries.size()) + " dòng đã dịch.");
     }
 };
-
-static bool tag_error(const Entry& e) { return !e.vi.empty() && !translation_ok(e.en, e.vi); }
-
-// ------------------------------------------------------------------ QA heuristics
-static size_t cp_len(const std::string& s) {  // UTF-8 code points
-    size_t n = 0;
-    for (unsigned char c : s) if ((c & 0xC0) != 0x80) n++;
-    return n;
-}
-static std::string trim_lower(std::string s) {
-    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    s = s.substr(a, b - a + 1);
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-// Translation is just a copy of the English (not actually translated).
-static bool qa_copy(const Entry& e) { return !e.vi.empty() && trim_lower(e.vi) == trim_lower(e.en); }
-// Translation length is suspiciously off vs source (UI overflow / dropped text).
-static bool qa_length(const Entry& e) {
-    if (e.vi.empty() || e.en.empty()) return false;
-    size_t a = cp_len(e.en), b = cp_len(e.vi);
-    if (a < 4) return false;
-    if (b > a * 11 / 5 + 12) return true;      // >2.2x+12: likely UI overflow
-    return a >= 16 && b * 5 < a * 2;           // <0.4x of a long sentence: content dropped
-}
-// Mark entries where the same English string got more than one distinct translation.
-static std::vector<char> inconsistent_mask(const std::vector<Entry>& es) {
-    std::unordered_map<std::string, std::string> first;
-    std::unordered_map<std::string, char> bad;
-    for (auto& e : es) {
-        if (e.vi.empty()) continue;
-        auto it = first.find(e.en);
-        if (it == first.end()) first.emplace(e.en, e.vi);
-        else if (it->second != e.vi) bad[e.en] = 1;
-    }
-    std::vector<char> mask(es.size(), 0);
-    for (size_t i = 0; i < es.size(); i++)
-        if (!es[i].vi.empty() && bad.count(es[i].en)) mask[i] = 1;
-    return mask;
-}
 
 static int64_t jint(const Json& o, const char* k, int64_t def) {
     const Json* p = o.find(k);
     return p && p->is_number() ? p->int64() : def;
-}
-
-static std::string ascii_lower(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-
-// Count occurrences of `from` in `s` (case-insensitive compares lowercased ASCII).
-static int count_occurrences(const std::string& s, const std::string& from, bool caseSensitive) {
-    if (from.empty()) return 0;
-    const std::string hay = caseSensitive ? s : ascii_lower(s);
-    const std::string ndl = caseSensitive ? from : ascii_lower(from);
-    int n = 0;
-    for (size_t pos = 0; (pos = hay.find(ndl, pos)) != std::string::npos; pos += ndl.size()) n++;
-    return n;
-}
-
-// Replace every occurrence of `from` with `to` in `s`; returns how many were replaced.
-static int replace_all(std::string& s, const std::string& from, const std::string& to, bool caseSensitive) {
-    if (from.empty()) return 0;
-    int n = 0;
-    if (caseSensitive) {
-        for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size()) {
-            s.replace(pos, from.size(), to);
-            n++;
-        }
-    } else {
-        std::string out;
-        std::string low = ascii_lower(s), flow = ascii_lower(from);
-        size_t i = 0;
-        while (i < s.size()) {
-            if (low.compare(i, flow.size(), flow) == 0) {
-                out += to;
-                i += flow.size();
-                n++;
-            } else {
-                out.push_back(s[i++]);
-            }
-        }
-        s = std::move(out);
-    }
-    return n;
 }
 
 // ------------------------------------------------------------------ JSON state
@@ -433,9 +348,17 @@ static Json state_json(WebApp& a) {
             Json o = Json::object();
             o["file"] = Json(it.file);
             o["size"] = Json((int64_t)it.size);
+            o["host"] = Json(it.url.find("huggingface") != std::string::npos ? "huggingface.co (Tencent)"
+                                                                               : "github.com (ggml-org)");
             items.push(o);
         }
         p["items"] = items;
+        p["root"] = Json(pathstr(a.plan.root));
+        std::error_code ec;
+        fs::path probe = a.plan.root;
+        while (!probe.empty() && !fs::exists(probe, ec)) probe = probe.parent_path();
+        auto sp = fs::space(probe, ec);
+        p["free"] = Json((int64_t)(ec ? 0 : sp.available));
         j["plan"] = p;
     }
     return j;
@@ -447,25 +370,17 @@ static Json entries_json(WebApp& a, int filter, const std::string& search, int o
     int matched = 0;
     std::lock_guard<std::mutex> lk(a.proj.mu);
     std::vector<char> inc;
-    if (filter == 6) inc = inconsistent_mask(a.proj.entries);
+    if (filter == 6) inc = qa_inconsistent_mask(a.proj.entries);
     for (int i = 0; i < (int)a.proj.entries.size(); i++) {
         const Entry& e = a.proj.entries[i];
-        if (filter == 1 && !e.vi.empty()) continue;
-        if (filter == 2 && e.vi.empty()) continue;
-        if (filter == 3 && !tag_error(e)) continue;
-        if (filter == 4 && !qa_copy(e)) continue;
-        if (filter == 5 && !qa_length(e)) continue;
-        if (filter == 6 && !(i < (int)inc.size() && inc[i])) continue;
-        if (!search.empty() && e.en.find(search) == std::string::npos && e.vi.find(search) == std::string::npos &&
-            e.key.find(search) == std::string::npos)
-            continue;
+        if (!qa_match(e, filter, search, i < (int)inc.size() && inc[i])) continue;
         if (matched >= offset && (int)rows.size() < limit) {
             Json o = Json::object();
             o["i"] = Json(i);
             o["key"] = Json(e.key);
             o["en"] = Json(e.en);
             o["vi"] = Json(e.vi);
-            o["err"] = Json(tag_error(e));
+            o["err"] = Json(qa_tag_error(e));
             rows.push(o);
         }
         matched++;
@@ -574,44 +489,13 @@ static void handle(sock_t fd, const Req& req) {
         return;
     }
     if (req.method == "GET" && p == "/api/export.csv") {
-        std::string out = "\xEF\xBB\xBF";  // UTF-8 BOM so Excel shows Vietnamese correctly
-        out += "id,key,en,vi\r\n";
-        if (a.opened) {
-            std::lock_guard<std::mutex> lk(a.proj.mu);
-            for (auto& e : a.proj.entries)
-                out += csv_encode(e.id) + "," + csv_encode(e.key) + "," + csv_encode(e.en) + "," +
-                       csv_encode(e.vi) + "\r\n";
-        }
-        send_response(fd, 200, "text/csv; charset=utf-8", out);
+        send_response(fd, 200, "text/csv; charset=utf-8", a.opened ? a.proj.export_csv() : std::string("id,key,en,vi\r\n"));
         return;
     }
     if (p == "/api/import") {
-        std::string csv = in.get_str("csv");
         int changed = 0, skipped = 0;
-        bool ok = false;
-        if (a.opened && !csv.empty()) {
-            auto rows = csv_parse(csv, ',');
-            int idCol = csv_find_column(rows, "id");
-            int viCol = csv_find_column(rows, "vi");
-            if (!rows.empty() && idCol >= 0 && viCol >= 0) {
-                ok = true;
-                std::lock_guard<std::mutex> lk(a.proj.mu);
-                std::unordered_map<std::string, int> byId;
-                for (int i = 0; i < (int)a.proj.entries.size(); i++) byId[a.proj.entries[i].id] = i;
-                for (size_t r = 1; r < rows.size(); r++) {
-                    int need = std::max(idCol, viCol);
-                    if ((int)rows[r].size() <= need) { skipped++; continue; }
-                    auto it = byId.find(rows[r][idCol].value);
-                    if (it == byId.end()) { skipped++; continue; }
-                    if (a.proj.entries[it->second].vi != rows[r][viCol].value) {
-                        a.proj.entries[it->second].vi = rows[r][viCol].value;
-                        changed++;
-                    }
-                }
-            }
-        }
-        if (changed) a.proj.save();
-        if (ok) a.log("Nhap CSV: cap nhat " + std::to_string(changed) + " dong, bo qua " + std::to_string(skipped));
+        bool ok = a.opened && a.proj.import_csv(in.get_str("csv"), changed, skipped);
+        if (ok) a.log("Nhập CSV: cập nhật " + std::to_string(changed) + " dòng, bỏ qua " + std::to_string(skipped));
         Json j = Json::object();
         j["ok"] = Json(ok);
         j["changed"] = Json(changed);
@@ -633,30 +517,13 @@ static void handle(sock_t fd, const Req& req) {
         Json j = Json::object();
         Json groups = Json::array();
         int totalGroups = 0;
-        if (a.opened) {
-            std::lock_guard<std::mutex> lk(a.proj.mu);
-            std::unordered_map<std::string, std::unordered_map<std::string, int>> m;
-            std::unordered_map<std::string, int> total;
-            for (auto& e : a.proj.entries) {
-                if (e.vi.empty()) continue;
-                m[e.en][e.vi]++;
-                total[e.en]++;
-            }
-            struct G { const std::string* en; int total; const std::unordered_map<std::string, int>* v; };
-            std::vector<G> gs;
-            for (auto& kv : m)
-                if (kv.second.size() > 1) gs.push_back({&kv.first, total[kv.first], &kv.second});
-            std::sort(gs.begin(), gs.end(), [](const G& x, const G& y) { return x.total > y.total; });
-            totalGroups = (int)gs.size();
-            for (auto& g : gs) {
-                if ((int)groups.size() >= 300) break;
+        if (a.opened)
+            for (auto& g : a.proj.variant_groups(300, totalGroups)) {
                 Json o = Json::object();
-                o["en"] = Json(*g.en);
+                o["en"] = Json(g.en);
                 o["total"] = Json(g.total);
-                std::vector<std::pair<std::string, int>> vs(g.v->begin(), g.v->end());
-                std::sort(vs.begin(), vs.end(), [](auto& x, auto& y) { return x.second > y.second; });
                 Json va = Json::array();
-                for (auto& pr : vs) {
+                for (auto& pr : g.variants) {
                     Json vo = Json::object();
                     vo["vi"] = Json(pr.first);
                     vo["count"] = Json(pr.second);
@@ -665,7 +532,6 @@ static void handle(sock_t fd, const Req& req) {
                 o["variants"] = va;
                 groups.push(o);
             }
-        }
         j["totalGroups"] = Json(totalGroups);
         j["groups"] = groups;
         send_json(fd, j);
@@ -673,17 +539,10 @@ static void handle(sock_t fd, const Req& req) {
     }
     if (p == "/api/consistency-apply") {
         std::string en = in.get_str("en"), vi = in.get_str("vi");
-        int changed = 0;
-        if (a.opened && !vi.empty()) {
-            std::lock_guard<std::mutex> lk(a.proj.mu);
-            for (auto& e : a.proj.entries)
-                if (e.en == en && !e.vi.empty() && e.vi != vi) { e.vi = vi; changed++; }
-        }
-        if (changed) {
-            a.proj.save();
-            a.log("Dong nhat: \"" + en.substr(0, 40) + "\" -> \"" + vi.substr(0, 40) + "\" (" +
-                  std::to_string(changed) + " dong)");
-        }
+        int changed = a.opened ? a.proj.unify(en, vi) : 0;
+        if (changed)
+            a.log("Đồng nhất: \"" + en.substr(0, 40) + "\" -> \"" + vi.substr(0, 40) + "\" (" +
+                  std::to_string(changed) + " dòng)");
         Json j = Json::object();
         j["ok"] = Json(true);
         j["changed"] = Json(changed);
@@ -695,12 +554,12 @@ static void handle(sock_t fd, const Req& req) {
         int translated = 0, untranslated = 0, tag = 0, copy = 0, length = 0, inconsistent = 0;
         if (a.opened) {
             std::lock_guard<std::mutex> lk(a.proj.mu);
-            std::vector<char> inc = inconsistent_mask(a.proj.entries);
+            std::vector<char> inc = qa_inconsistent_mask(a.proj.entries);
             for (size_t i = 0; i < a.proj.entries.size(); i++) {
                 const Entry& e = a.proj.entries[i];
                 if (e.vi.empty()) { untranslated++; continue; }
                 translated++;
-                if (tag_error(e)) tag++;
+                if (qa_tag_error(e)) tag++;
                 if (qa_copy(e)) copy++;
                 if (qa_length(e)) length++;
                 if (i < inc.size() && inc[i]) inconsistent++;
@@ -730,7 +589,7 @@ static void handle(sock_t fd, const Req& req) {
     }
     if (p == "/api/open") { a.open_game(in.get_str("path")); send_json(fd, state_json(a)); return; }
     if (p == "/api/scan") {
-        if (a.opened) a.run("Quet", [&a] { a.proj.scan(a.logger()); });
+        if (a.opened) a.run("Quét", [&a] { a.proj.scan(a.logger()); });
         send_json(fd, state_json(a));
         return;
     }
@@ -743,7 +602,7 @@ static void handle(sock_t fd, const Req& req) {
         std::string mode = in.get_str("mode");
         if (a.opened && !a.busy) {
             if (mode == "all") {
-                a.run("Dich", [&a] {
+                a.run("Dịch", [&a] {
                     a.proj.reload_glossary();
                     a.proj.translate(true, a.stop, a.done, a.total, a.logger(), a.engine_config());
                 });
@@ -751,12 +610,12 @@ static void handle(sock_t fd, const Req& req) {
                 std::vector<int> rows;
                 if (auto r = in.find("rows"))
                     for (auto& v : r->items()) rows.push_back((int)v.int64());
-                a.run("Dich", [&a, rows] {
+                a.run("Dịch", [&a, rows] {
                     a.proj.reload_glossary();
                     a.proj.translate_rows(rows, a.stop, a.done, a.total, a.logger(), a.engine_config());
                 });
             } else {
-                a.run("Dich", [&a] {
+                a.run("Dịch", [&a] {
                     a.proj.reload_glossary();
                     a.proj.translate(false, a.stop, a.done, a.total, a.logger(), a.engine_config());
                 });
@@ -771,7 +630,7 @@ static void handle(sock_t fd, const Req& req) {
         return;
     }
     if (p == "/api/restore") {
-        if (a.opened) a.run("Khoi phuc", [&a] { a.proj.restore(a.logger()); });
+        if (a.opened) a.run("Khôi phục", [&a] { a.proj.restore(a.logger()); });
         send_json(fd, state_json(a));
         return;
     }
@@ -802,34 +661,11 @@ static void handle(sock_t fd, const Req& req) {
             send_json(fd, j);
             return;
         }
-        int changed = 0, occ = 0;
-        {
-            std::lock_guard<std::mutex> lk(a.proj.mu);
-            auto wanted = [&](int idx) {
-                if (only.empty()) return true;
-                for (int x : only) if (x == idx) return true;
-                return false;
-            };
-            for (int i = 0; i < (int)a.proj.entries.size(); i++) {
-                if (!wanted(i)) continue;
-                std::string& t = a.proj.entries[i].vi;  // only the translation is edited
-                if (t.empty()) continue;
-                int c = count_occurrences(t, find, cs);
-                if (!c) continue;
-                occ += c;
-                if (!preview) {
-                    replace_all(t, find, repl, cs);
-                    changed++;
-                } else {
-                    changed++;
-                }
-            }
-        }
-        if (!preview && occ) {
-            a.proj.save();
-            a.log("Thay the: \"" + find + "\" -> \"" + repl + "\" (" + std::to_string(occ) + " cho, " +
-                  std::to_string(changed) + " dong)");
-        }
+        int occ = 0;
+        int changed = a.proj.replace_vi(find, repl, cs, preview, only, occ);
+        if (!preview && occ)
+            a.log("Thay thế: \"" + find + "\" -> \"" + repl + "\" (" + std::to_string(occ) + " chỗ, " +
+                  std::to_string(changed) + " dòng)");
         j["ok"] = Json(true);
         j["changed"] = Json(changed);
         j["occurrences"] = Json(occ);
@@ -927,6 +763,7 @@ int main(int argc, char** argv) {
     g_app.appDir = n > 0 ? (exe[n] = 0, fs::path(exe).parent_path()) : fs::current_path();
 #endif
     g_app.load_settings();
+    if (!g_app.path.empty()) g_app.open_game(g_app.path);  // like the Windows GUI: reopen the last game
 
     // background poller: is the local llama-server answering /health?
     g_app.poller = std::thread([] {

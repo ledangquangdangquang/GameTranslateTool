@@ -351,7 +351,7 @@ async function loadEntries(off){
     const en=document.createElement('td'); en.className='en'; en.textContent=e.en;
     const vd=document.createElement('td'); vd.className='vi';
     const ta=document.createElement('textarea'); ta.className='vi-edit'; ta.rows=1; ta.value=e.vi;
-    if(e.err) ta.style.borderColor='var(--err)';
+    if(e.err){ ta.style.borderColor='var(--err)'; ta.title='Thiếu/thừa tag, ngoặc hoặc có chữ lạ so với bản gốc — sẽ giữ tiếng Anh khi ghi.'; }
     ta.onchange=()=>api('/api/entry',{i:e.i,vi:ta.value}).then(()=>refreshState());
     vd.appendChild(ta);
     tr.append(k,en,vd); tb.appendChild(tr);
@@ -384,8 +384,9 @@ function applyState(s){
   const ms=$('modelStatus');
   ms.textContent='Model: '+(s.serverReady?'đang chạy':(s.serverRunning?'đang nạp...':'chưa chạy'));
   ms.className='pill '+(s.serverReady?'ok':(s.serverRunning?'warn':''));
-  $('btnServer').textContent=s.serverRunning?'Tắt model':'Bật model';
-  $('btnServer').disabled=s.modelMissing&&!s.serverRunning;
+  $('btnServer').textContent=s.serverRunning?'Tắt model':(s.serverReady?'(chạy ngoài app)':'Bật model');
+  // a server we didn't start can't be stopped from here (we only kill our own process)
+  $('btnServer').disabled=(s.modelMissing&&!s.serverRunning)||(s.serverReady&&!s.serverRunning);
   $('modelMissingBox').style.display=(s.modelMissing&&!s.serverReady)?'':'none';
 
   // plan
@@ -393,7 +394,13 @@ function applyState(s){
     $('planBox').style.display='';
     $('planNote').textContent=s.plan.note||'';
     $('planError').textContent=s.plan.error||'';
-    $('planItems').innerHTML=(s.plan.items||[]).map(i=>`${i.file} — ${human(i.size)}`).join('<br>');
+    const items=s.plan.items||[], esc=v=>String(v||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+    $('planItems').innerHTML=items.length
+      ? items.map(i=>`${esc(i.file)} — ${human(i.size)} <span class="mut">(${esc(i.host)})</span>`).join('<br>')+
+        `<br>Tổng: ${human(s.plan.total)}. Ổ đĩa còn trống: ${human(s.plan.free)}.<br>Lưu vào: ${esc(s.plan.root)}`+
+        `<br>Kiểm tra SHA-256 sau khi tải. Bị ngắt giữa chừng thì lần sau tải tiếp.`
+      : 'Đã có đủ model và llama.cpp, không cần tải gì.';
+    $('btnDownload').style.display=items.length?'':'none';
     $('btnDownload').disabled=!!s.plan.error||s.busy;
     const dt=+s.plan.dlTotal||+s.plan.total||0, dd=+s.plan.dlDone||0;
     $('dlBar').style.width=(dt?100*dd/dt:0)+'%';

@@ -92,14 +92,26 @@ static std::string to_utf8(const std::wstring& w) {
     return s;
 }
 
-static std::string pick_folder(HWND owner) {
+enum class Pick { Folder, OpenCsv, SaveCsv };
+static std::string pick_path(HWND owner, Pick kind) {
     std::string out;
-    IFileOpenDialog* dlg = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+    IFileDialog* dlg = nullptr;
+    HRESULT hr = kind == Pick::SaveCsv
+                     ? CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))
+                     : CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (SUCCEEDED(hr)) {
         DWORD opts;
         dlg->GetOptions(&opts);
-        dlg->SetOptions(opts | FOS_PICKFOLDERS);
-        dlg->SetTitle(L"Chọn thư mục game (Unity / GameMaker / Godot / Ren'Py)");
+        if (kind == Pick::Folder) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS);
+            dlg->SetTitle(L"Chọn thư mục game (Unity / GameMaker / Godot / Ren'Py / Unreal)");
+        } else {
+            COMDLG_FILTERSPEC f[] = {{L"CSV (*.csv)", L"*.csv"}};
+            dlg->SetFileTypes(1, f);
+            dlg->SetDefaultExtension(L"csv");
+            if (kind == Pick::SaveCsv) dlg->SetFileName(L"unitytl.csv");
+            dlg->SetTitle(kind == Pick::SaveCsv ? L"Xuất CSV" : L"Nhập CSV");
+        }
         if (SUCCEEDED(dlg->Show(owner))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dlg->GetResult(&item))) {
@@ -144,10 +156,12 @@ struct App {
     std::atomic<bool> serverReady{false}, quitting{false};
     std::thread poller;
 
+    bool context = true;  // local engine: feed recent lines as context (same default as the web GUI)
     EngineConfig engine_config() const {
         EngineConfig c;
         c.kind = engine == 1 ? EngineConfig::Local : EngineConfig::Google;
         c.port = port;
+        c.context = context;
         return c;
     }
 
@@ -233,8 +247,47 @@ struct App {
         }
     }
 
-    int filter = 0;  // 0 all, 1 untranslated, 2 translated, 3 tag errors
+    int filter = 0;  // qa_match ids: 0 all, 1 untranslated, 2 translated, 3 tag, 4 copy, 5 length, 6 inconsistent
     std::string search;
+    // review tools (same as the web GUI)
+    bool showQa = false, showReplace = false;
+    int qaTag = 0, qaCopy = 0, qaLength = 0, qaInconsistent = 0;
+    std::string rfFind, rfRepl, rfInfo;
+    bool rfCase = true, rfScope = false;
+    std::vector<Project::VariantGroup> groups;
+    int totalGroups = 0;
+
+    void run_qa() {
+        std::lock_guard<std::mutex> lk(proj.mu);
+        std::vector<char> inc = qa_inconsistent_mask(proj.entries);
+        qaTag = qaCopy = qaLength = qaInconsistent = 0;
+        for (size_t i = 0; i < proj.entries.size(); i++) {
+            const Entry& e = proj.entries[i];
+            qaTag += qa_tag_error(e);
+            qaCopy += qa_copy(e);
+            qaLength += qa_length(e);
+            qaInconsistent += inc[i];
+        }
+        showQa = true;
+    }
+    void export_csv() {
+        std::string p = pick_path(hwnd, Pick::SaveCsv);
+        if (p.empty()) return;
+        try {
+            write_file(u8path(p), proj.export_csv());
+            log("Đã xuất CSV: " + p);
+        } catch (const std::exception& e) { log(std::string("LỖI xuất CSV: ") + e.what()); }
+    }
+    void import_csv() {
+        std::string p = pick_path(hwnd, Pick::OpenCsv);
+        if (p.empty()) return;
+        int changed = 0, skipped = 0;
+        try {
+            if (proj.import_csv(read_text(u8path(p)), changed, skipped))
+                log("Nhập CSV: cập nhật " + std::to_string(changed) + " dòng, bỏ qua " + std::to_string(skipped));
+            else log("Nhập CSV lỗi: file cần có cột 'id' và 'vi' (xuất từ UnityTL).");
+        } catch (const std::exception& e) { log(std::string("LỖI nhập CSV: ") + e.what()); }
+    }
     int selected = -1;
     bool sourcesDirty = false;
     HWND hwnd = nullptr;
@@ -289,6 +342,7 @@ struct App {
         j["serverExe"] = Json(serverExe);
         j["model"] = Json(modelPath);
         j["port"] = Json(port);
+        j["context"] = Json(context);  // settings file is shared with unitytl-web
         try { write_file(exe_dir() / "unitytl_settings.json", j.dump(1)); } catch (...) {}
     }
     void load_settings() {
@@ -299,12 +353,12 @@ struct App {
             modelPath = j.get_str("model");
             if (auto e = j.find("engine")) engine = (int)e->int64();
             if (auto p = j.find("port")) port = (int)p->int64();
+            if (auto c = j.find("context")) context = c->boolean();
         } catch (...) {}
         find_local_model();
     }
 };
 
-static bool tag_error(const Entry& e) { return !e.vi.empty() && !translation_ok(e.en, e.vi); }
 
 static void draw(App& a) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -321,7 +375,7 @@ static void draw(App& a) {
     ImGui::SameLine();
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("Chọn...")) {
-        std::string p = pick_folder(a.hwnd);
+        std::string p = pick_path(a.hwnd, Pick::Folder);
         if (!p.empty()) { a.path = p; enter = true; }
     }
     ImGui::SameLine();
@@ -386,6 +440,9 @@ static void draw(App& a) {
                 if (ImGui::Button("Tải model...", ImVec2(-1, 0))) a.check_download();
                 ImGui::EndDisabled();
             }
+            if (ImGui::Checkbox("Dịch theo ngữ cảnh (3 câu trước)", &a.context)) a.save_settings();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Đưa 3 câu đã dịch trước đó làm ngữ cảnh - hội thoại mượt hơn, chậm hơn chút.");
             if (ImGui::TreeNode("Đường dẫn model")) {
                 ImGui::BeginDisabled(busy || a.server_running());
                 if (ImGui::SmallButton("Tải lại / kiểm tra model...")) a.check_download();
@@ -419,6 +476,8 @@ static void draw(App& a) {
             ImGui::TextUnformatted("Font cho chữ pixel (vẽ không khử răng cưa):");
             ImGui::SetNextItemWidth(-1);
             if (ImGui::InputText("##gmpixel", &a.proj.gmPixelFont)) a.proj.save();
+            if (ImGui::Checkbox("Viết ạ..ỹ bằng mã 2 byte", &a.proj.gmFold3)) a.proj.save();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bật khi game crash với UTF-8 3 byte.");
         }
         if (ImGui::Button("GHI VÀO GAME", ImVec2(-1, 34)))
             a.run("Ghi", [&a] { a.proj.save(); a.proj.inject(a.logger()); });
@@ -447,6 +506,10 @@ static void draw(App& a) {
             a.proj.reload_glossary();
             ShellExecuteW(nullptr, L"open", L"notepad.exe", a.proj.glossary_file().wstring().c_str(), nullptr, SW_SHOW);
         }
+        float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+        if (ImGui::Button("Xuất CSV", ImVec2(half, 0))) a.export_csv();
+        ImGui::SameLine();
+        if (ImGui::Button("Nhập CSV", ImVec2(half, 0))) a.import_csv();
         ImGui::EndDisabled();
         if (busy) {
             if (ImGui::Button("DỪNG", ImVec2(-1, 0))) a.stop = true;
@@ -512,26 +575,109 @@ static void draw(App& a) {
     ImGui::SameLine();
     ImGui::BeginChild("right", ImVec2(0, -bottomH), ImGuiChildFlags_Borders);
     if (a.opened) {
-        const char* filters[] = {"Tất cả", "Chưa dịch", "Đã dịch", "Lỗi tag"};
-        ImGui::SetNextItemWidth(140);
-        ImGui::Combo("##filter", &a.filter, filters, 4);
+        const char* filters[] = {"Tất cả", "Chưa dịch", "Đã dịch", "Lỗi tag",
+                                 "Nghi chưa dịch (trùng gốc)", "Dài bất thường", "Dịch không nhất quán"};
+        ImGui::SetNextItemWidth(210);
+        ImGui::Combo("##filter", &a.filter, filters, 7);
+        ImGui::SameLine();
+        if (ImGui::Button("QA")) a.run_qa();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Đếm lỗi chất lượng");
+        ImGui::SameLine();
+        if (ImGui::Button("Đồng nhất")) {
+            a.groups = a.proj.variant_groups(300, a.totalGroups);
+            ImGui::OpenPopup("consistency");
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gộp các cách dịch khác nhau của cùng câu gốc");
+        ImGui::SameLine();
+        if (ImGui::Button("Tìm/Thay")) a.showReplace = !a.showReplace;
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##search", "Tìm trong bản gốc / bản dịch / key...", &a.search);
 
+        if (a.showQa) {
+            const int counts[] = {a.qaTag, a.qaCopy, a.qaLength, a.qaInconsistent};
+            const char* labels[] = {"Lỗi tag", "Nghi chưa dịch", "Dài bất thường", "Không nhất quán"};
+            for (int k = 0; k < 4; k++) {
+                ImGui::PushID(k);
+                std::string l = std::string(labels[k]) + ": " + std::to_string(counts[k]);
+                ImGui::BeginDisabled(counts[k] == 0);
+                if (ImGui::SmallButton(l.c_str())) a.filter = 3 + k;  // filter ids 3..6, same order
+                ImGui::EndDisabled();
+                ImGui::PopID();
+                ImGui::SameLine();
+            }
+            if (ImGui::SmallButton("x##qa")) a.showQa = false;
+        }
+
         std::vector<int> rows;
         {
             std::lock_guard<std::mutex> lk(a.proj.mu);
-            for (int i = 0; i < (int)a.proj.entries.size(); i++) {
-                const Entry& e = a.proj.entries[i];
-                if (a.filter == 1 && !e.vi.empty()) continue;
-                if (a.filter == 2 && e.vi.empty()) continue;
-                if (a.filter == 3 && !tag_error(e)) continue;
-                if (!a.search.empty() && e.en.find(a.search) == std::string::npos &&
-                    e.vi.find(a.search) == std::string::npos && e.key.find(a.search) == std::string::npos)
-                    continue;
-                rows.push_back(i);
+            std::vector<char> inc;
+            if (a.filter == 6) inc = qa_inconsistent_mask(a.proj.entries);
+            for (int i = 0; i < (int)a.proj.entries.size(); i++)
+                if (qa_match(a.proj.entries[i], a.filter, a.search, a.filter == 6 && inc[i])) rows.push_back(i);
+        }
+
+        if (a.showReplace) {
+            float w = (ImGui::GetContentRegionAvail().x - 520) / 2;
+            ImGui::SetNextItemWidth(w > 120 ? w : 120);
+            ImGui::InputTextWithHint("##rfFind", "Tìm (trong bản dịch)...", &a.rfFind);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(w > 120 ? w : 120);
+            ImGui::InputTextWithHint("##rfRepl", "Thay bằng...", &a.rfRepl);
+            ImGui::SameLine();
+            ImGui::Checkbox("Hoa/thường", &a.rfCase);
+            ImGui::SameLine();
+            ImGui::Checkbox("Chỉ dòng đang lọc", &a.rfScope);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(a.busy || a.rfFind.empty());
+            for (bool preview : {true, false}) {
+                if (!preview) ImGui::SameLine();
+                if (ImGui::Button(preview ? "Xem trước" : "Thay tất cả")) {
+                    int occ = 0;
+                    int n = a.proj.replace_vi(a.rfFind, a.rfRepl, a.rfCase, preview,
+                                              a.rfScope ? rows : std::vector<int>{}, occ);
+                    std::string info = std::to_string(occ) + " chỗ trong " + std::to_string(n) + " dòng.";
+                    a.rfInfo = (preview ? "Sẽ thay " : "Đã thay ") + info;
+                    if (!preview && occ)
+                        a.log("Thay thế: \"" + a.rfFind + "\" -> \"" + a.rfRepl + "\" (" + info + ")");
+                }
             }
+            ImGui::EndDisabled();
+            if (!a.rfInfo.empty()) ImGui::TextDisabled("%s", a.rfInfo.c_str());
+        }
+
+        ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal("consistency")) {
+            ImGui::TextWrapped("%zu/%d nhóm cùng câu gốc nhưng dịch khác nhau. Bấm một bản dịch để áp cho cả nhóm.",
+                               a.groups.size(), a.totalGroups);
+            ImGui::BeginChild("groups", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_Borders);
+            if (a.groups.empty()) ImGui::TextDisabled("Không có nhóm nào - cách dịch đã nhất quán.");
+            int applied = -1;
+            for (size_t g = 0; g < a.groups.size(); g++) {
+                auto& grp = a.groups[g];
+                ImGui::PushID((int)g);
+                ImGui::TextDisabled("EN: %s", grp.en.c_str());
+                for (size_t v = 0; v < grp.variants.size(); v++) {
+                    ImGui::PushID((int)v);
+                    std::string l = grp.variants[v].first + "  (" + std::to_string(grp.variants[v].second) + ")";
+                    if (ImGui::Button(l.c_str()) && applied < 0) {
+                        int n = a.proj.unify(grp.en, grp.variants[v].first);
+                        a.log("Đồng nhất: \"" + grp.en.substr(0, 40) + "\" -> \"" + grp.variants[v].first.substr(0, 40) +
+                              "\" (" + std::to_string(n) + " dòng)");
+                        applied = (int)g;
+                    }
+                    ImGui::SameLine();
+                    ImGui::PopID();
+                }
+                ImGui::NewLine();
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (applied >= 0) a.groups.erase(a.groups.begin() + applied);
+            ImGui::EndChild();
+            if (ImGui::Button("Đóng", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
         }
         if (!a.search.empty()) {
             ImGui::BeginDisabled(a.busy || rows.empty() || (a.engine == 1 && !a.serverReady));
@@ -576,7 +722,7 @@ static void draw(App& a) {
                     std::string vi = e.vi.substr(0, 200);
                     std::replace(vi.begin(), vi.end(), '\n', ' ');
                     if (vi.empty()) ImGui::TextDisabled("(chưa dịch)");
-                    else if (tag_error(e)) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", vi.c_str());
+                    else if (qa_tag_error(e)) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", vi.c_str());
                     else ImGui::TextUnformatted(vi.c_str());
                 }
             }
@@ -591,7 +737,7 @@ static void draw(App& a) {
             if (ImGui::SmallButton("X")) a.selected = -1;
             ImGui::InputTextMultiline("##en", &e.en, ImVec2(-1, 55), ImGuiInputTextFlags_ReadOnly);
             ImGui::TextUnformatted("Bản dịch (sửa trực tiếp, tự lưu):");
-            if (tag_error(e)) {
+            if (qa_tag_error(e)) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "  thiếu/thừa tag, ngoặc hoặc có chữ lạ so với bản gốc!");
             }

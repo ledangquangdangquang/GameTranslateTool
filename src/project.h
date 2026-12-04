@@ -17,6 +17,16 @@ struct Entry {
 
 using LogFn = std::function<void(const std::string&)>;
 
+// ---- QA filters, shared by GUI/web. Filter ids: 0 all, 1 untranslated, 2 translated, 3 tag error,
+// 4 copy of source, 5 abnormal length, 6 inconsistent.
+bool qa_tag_error(const Entry& e);
+bool qa_copy(const Entry& e);    // translation is just the English again
+bool qa_length(const Entry& e);  // suspicious length vs source (UI overflow / dropped text)
+// 1 where the same `en` got more than one distinct translation. Caller holds proj.mu.
+std::vector<char> qa_inconsistent_mask(const std::vector<Entry>& es);
+// `inconsistent` = that entry's qa_inconsistent_mask value (only read for filter 6).
+bool qa_match(const Entry& e, int filter, const std::string& search, bool inconsistent);
+
 class Project {
 public:
     fs::path root, dataDir;  // GameMaker: dataDir == root (folder of data.win)
@@ -68,6 +78,19 @@ public:
     void check_log(const LogFn& log) const;
 
     int translated_count() const;
+
+    // ---- review tools shared by the Windows GUI and the web GUI (all lock `mu` themselves)
+    std::string export_csv() const;  // UTF-8 BOM + "id,key,en,vi"
+    // Sets vi by matching `id`; saves when anything changed. False if no id/vi columns.
+    bool import_csv(const std::string& csv, int& changed, int& skipped);
+    // Find/replace inside translations only (rows: restrict to these indices; empty = all).
+    // Returns rows touched; `occurrences` = matches. preview=true changes nothing.
+    int replace_vi(const std::string& find, const std::string& repl, bool caseSensitive, bool preview,
+                   const std::vector<int>& rows, int& occurrences);
+    struct VariantGroup { std::string en; int total; std::vector<std::pair<std::string, int>> variants; };
+    // Same source translated more than one way, most frequent first (at most `limit`).
+    std::vector<VariantGroup> variant_groups(size_t limit, int& totalGroups) const;
+    int unify(const std::string& en, const std::string& vi);  // apply vi to every translated row with this en
 
     // Unreal only: forces the engine's active culture to "vi" via the user's saved Engine.ini, since the
     // in-game menu doesn't offer "Vietnamese" as a choice. Outside the game's own files, so - unlike

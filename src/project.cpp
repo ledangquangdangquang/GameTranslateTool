@@ -1833,3 +1833,158 @@ void Project::check_log(const LogFn& log) const {
     log(errors ? "Log game co loi o tren (" + pathstr(p) + ")."
                : "Log game: khong thay loi (" + pathstr(p) + ").");
 }
+
+// ------------------------------------------------------------------ review tools (GUI + web)
+static size_t cp_len(const std::string& s) {  // UTF-8 code points
+    size_t n = 0;
+    for (unsigned char c : s) if ((c & 0xC0) != 0x80) n++;
+    return n;
+}
+static std::string ascii_lower(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+static std::string trim_lower(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? "" : ascii_lower(s.substr(a, b - a + 1));
+}
+
+bool qa_tag_error(const Entry& e) { return !e.vi.empty() && !translation_ok(e.en, e.vi); }
+bool qa_copy(const Entry& e) { return !e.vi.empty() && trim_lower(e.vi) == trim_lower(e.en); }
+bool qa_length(const Entry& e) {
+    if (e.vi.empty() || e.en.empty()) return false;
+    size_t a = cp_len(e.en), b = cp_len(e.vi);
+    if (a < 4) return false;
+    if (b > a * 11 / 5 + 12) return true;  // >2.2x+12: likely UI overflow
+    return a >= 16 && b * 5 < a * 2;       // <0.4x of a long sentence: content dropped
+}
+std::vector<char> qa_inconsistent_mask(const std::vector<Entry>& es) {
+    std::unordered_map<std::string, const std::string*> first;
+    std::unordered_set<std::string> bad;
+    for (auto& e : es) {
+        if (e.vi.empty()) continue;
+        auto it = first.emplace(e.en, &e.vi).first;
+        if (*it->second != e.vi) bad.insert(e.en);
+    }
+    std::vector<char> mask(es.size(), 0);
+    for (size_t i = 0; i < es.size(); i++)
+        if (!es[i].vi.empty() && bad.count(es[i].en)) mask[i] = 1;
+    return mask;
+}
+bool qa_match(const Entry& e, int filter, const std::string& search, bool inconsistent) {
+    if (filter == 1 && !e.vi.empty()) return false;
+    if (filter == 2 && e.vi.empty()) return false;
+    if (filter == 3 && !qa_tag_error(e)) return false;
+    if (filter == 4 && !qa_copy(e)) return false;
+    if (filter == 5 && !qa_length(e)) return false;
+    if (filter == 6 && !inconsistent) return false;
+    return search.empty() || e.en.find(search) != std::string::npos || e.vi.find(search) != std::string::npos ||
+           e.key.find(search) != std::string::npos;
+}
+
+std::string Project::export_csv() const {
+    std::string out = "\xEF\xBB\xBF";  // UTF-8 BOM so Excel shows Vietnamese correctly
+    out += "id,key,en,vi\r\n";
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& e : entries)
+        out += csv_encode(e.id) + "," + csv_encode(e.key) + "," + csv_encode(e.en) + "," + csv_encode(e.vi) + "\r\n";
+    return out;
+}
+
+bool Project::import_csv(const std::string& csv, int& changed, int& skipped) {
+    changed = skipped = 0;
+    auto rows = csv_parse(csv.substr(csv_bom(csv)), ',');
+    int idCol = csv_find_column(rows, "id"), viCol = csv_find_column(rows, "vi");
+    if (rows.empty() || idCol < 0 || viCol < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        std::unordered_map<std::string, int> byId;
+        for (int i = 0; i < (int)entries.size(); i++) byId[entries[i].id] = i;
+        for (size_t r = 1; r < rows.size(); r++) {
+            if ((int)rows[r].size() <= std::max(idCol, viCol)) { skipped++; continue; }
+            auto it = byId.find(rows[r][idCol].value);
+            if (it == byId.end()) { skipped++; continue; }
+            if (entries[it->second].vi != rows[r][viCol].value) {
+                entries[it->second].vi = rows[r][viCol].value;
+                changed++;
+            }
+        }
+    }
+    if (changed) save();
+    return true;
+}
+
+static int count_occurrences(const std::string& s, const std::string& from, bool cs) {
+    const std::string hay = cs ? s : ascii_lower(s), ndl = cs ? from : ascii_lower(from);
+    int n = 0;
+    for (size_t pos = 0; (pos = hay.find(ndl, pos)) != std::string::npos; pos += ndl.size()) n++;
+    return n;
+}
+static void replace_all(std::string& s, const std::string& from, const std::string& to, bool cs) {
+    if (cs) {
+        for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size()) s.replace(pos, from.size(), to);
+        return;
+    }
+    std::string out, low = ascii_lower(s), flow = ascii_lower(from);
+    for (size_t i = 0; i < s.size();) {
+        if (low.compare(i, flow.size(), flow) == 0) { out += to; i += flow.size(); }
+        else out.push_back(s[i++]);
+    }
+    s = std::move(out);
+}
+
+int Project::replace_vi(const std::string& find, const std::string& repl, bool cs, bool preview,
+                        const std::vector<int>& rows, int& occurrences) {
+    occurrences = 0;
+    if (find.empty()) return 0;
+    int changed = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        std::unordered_set<int> only(rows.begin(), rows.end());
+        for (int i = 0; i < (int)entries.size(); i++) {
+            if (!only.empty() && !only.count(i)) continue;
+            std::string& t = entries[i].vi;  // only the translation is edited
+            if (t.empty()) continue;
+            int c = count_occurrences(t, find, cs);
+            if (!c) continue;
+            occurrences += c;
+            changed++;
+            if (!preview) replace_all(t, find, repl, cs);
+        }
+    }
+    if (!preview && occurrences) save();
+    return changed;
+}
+
+std::vector<Project::VariantGroup> Project::variant_groups(size_t limit, int& totalGroups) const {
+    std::vector<VariantGroup> gs;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        std::unordered_map<std::string, std::unordered_map<std::string, int>> m;
+        for (auto& e : entries)
+            if (!e.vi.empty()) m[e.en][e.vi]++;
+        for (auto& kv : m) {
+            if (kv.second.size() < 2) continue;
+            VariantGroup g{kv.first, 0, {kv.second.begin(), kv.second.end()}};
+            for (auto& v : g.variants) g.total += v.second;
+            std::sort(g.variants.begin(), g.variants.end(), [](auto& x, auto& y) { return x.second > y.second; });
+            gs.push_back(std::move(g));
+        }
+    }
+    std::sort(gs.begin(), gs.end(), [](const VariantGroup& x, const VariantGroup& y) { return x.total > y.total; });
+    totalGroups = (int)gs.size();
+    if (gs.size() > limit) gs.resize(limit);
+    return gs;
+}
+
+int Project::unify(const std::string& en, const std::string& vi) {
+    if (vi.empty()) return 0;
+    int changed = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries)
+            if (e.en == en && !e.vi.empty() && e.vi != vi) { e.vi = vi; changed++; }
+    }
+    if (changed) save();
+    return changed;
+}
