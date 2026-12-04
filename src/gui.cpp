@@ -12,6 +12,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "downloader.h"
+#include "eta.h"
 #include "json.h"
 #include "misc/cpp/imgui_stdlib.h"
 #include "probe.h"
@@ -143,6 +144,7 @@ struct App {
     std::atomic<bool> busy{false}, stop{false};
     std::atomic<int> done{0}, total{0};
     std::string jobName;
+    Eta eta;
 
     std::mutex logMu;
     std::vector<std::string> logLines;
@@ -156,7 +158,7 @@ struct App {
     std::atomic<bool> serverReady{false}, quitting{false};
     std::thread poller;
 
-    bool context = true;  // local engine: feed recent lines as context (same default as the web GUI)
+    bool context = false;  // local engine: feed recent lines as context (off: faster, parallel)
     EngineConfig engine_config() const {
         EngineConfig c;
         c.kind = engine == 1 ? EngineConfig::Local : EngineConfig::Google;
@@ -222,10 +224,11 @@ struct App {
         DWORD code = 0;
         return server.hProcess && GetExitCodeProcess(server.hProcess, &code) && code == STILL_ACTIVE;
     }
+    // -np 4: four slots for translate_parallel; -c is split across slots, so 8192 = 2048 tokens each
     void start_server() {
         if (server_running()) return;
         std::wstring cmd = L"\"" + u8path(serverExe).wstring() + L"\" -m \"" + u8path(modelPath).wstring() +
-                           L"\" -ngl 99 -c 4096 --host 127.0.0.1 --port " + std::to_wstring(port);
+                           L"\" -ngl 99 -c 8192 -np 4 --host 127.0.0.1 --port " + std::to_wstring(port);
         STARTUPINFOW si{sizeof si};
         std::wstring dir = u8path(serverExe).parent_path().wstring();
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si,
@@ -251,7 +254,7 @@ struct App {
     std::string search;
     // review tools (same as the web GUI)
     bool showQa = false, showReplace = false;
-    int qaTag = 0, qaCopy = 0, qaLength = 0, qaInconsistent = 0;
+    int qaTag = 0, qaCopy = 0, qaLength = 0, qaInconsistent = 0, qaStyle = 0;
     std::string rfFind, rfRepl, rfInfo;
     bool rfCase = true, rfScope = false;
     std::vector<Project::VariantGroup> groups;
@@ -260,13 +263,14 @@ struct App {
     void run_qa() {
         std::lock_guard<std::mutex> lk(proj.mu);
         std::vector<char> inc = qa_inconsistent_mask(proj.entries);
-        qaTag = qaCopy = qaLength = qaInconsistent = 0;
+        qaTag = qaCopy = qaLength = qaInconsistent = qaStyle = 0;
         for (size_t i = 0; i < proj.entries.size(); i++) {
             const Entry& e = proj.entries[i];
             qaTag += qa_tag_error(e);
             qaCopy += qa_copy(e);
             qaLength += qa_length(e);
             qaInconsistent += inc[i];
+            qaStyle += qa_style_lost(e);
         }
         showQa = true;
     }
@@ -308,6 +312,7 @@ struct App {
         busy = true;
         stop = false;
         jobName = name;
+        eta.reset();
         job = std::thread([this, fn] {
             try {
                 fn();
@@ -442,7 +447,8 @@ static void draw(App& a) {
             }
             if (ImGui::Checkbox("Dịch theo ngữ cảnh (3 câu trước)", &a.context)) a.save_settings();
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Đưa 3 câu đã dịch trước đó làm ngữ cảnh - hội thoại mượt hơn, chậm hơn chút.");
+                ImGui::SetTooltip("Đưa 3 câu đã dịch trước đó làm ngữ cảnh - hội thoại mượt hơn nhưng chậm hơn nhiều:\n"
+                                  "phải dịch từng câu một. Tắt thì dịch 4 câu song song.");
             if (ImGui::TreeNode("Đường dẫn model")) {
                 ImGui::BeginDisabled(busy || a.server_running());
                 if (ImGui::SmallButton("Tải lại / kiểm tra model...")) a.check_download();
@@ -465,6 +471,19 @@ static void draw(App& a) {
                 a.proj.reload_glossary();
                 a.proj.translate(false, a.stop, a.done, a.total, a.logger(), a.engine_config());
             });
+        if (ImGui::Button("Dịch lại các dòng lỗi tag", ImVec2(-1, 0))) {
+            std::vector<int> rows = a.proj.tag_error_rows();
+            if (rows.empty()) a.log("Không có dòng nào lỗi tag.");
+            else
+                a.run("Dịch", [&a, rows] {
+                    a.log("Dịch lại " + std::to_string(rows.size()) + " dòng lỗi tag...");
+                    a.proj.reload_glossary();
+                    a.proj.translate_rows(rows, a.stop, a.done, a.total, a.logger(), a.engine_config());
+                });
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Dịch lại những dòng bị mất/hỏng tag ({i}, <color>, {0}...). Bấm thêm lần nữa\n"
+                              "có thể cứu thêm vài dòng (mỗi lần model trả lời hơi khác).");
         if (ImGui::Button("Dịch lại TẤT CẢ", ImVec2(-1, 0))) ImGui::OpenPopup("confirm_all");
         ImGui::EndDisabled();
         ImGui::BeginDisabled(busy);
@@ -576,9 +595,10 @@ static void draw(App& a) {
     ImGui::BeginChild("right", ImVec2(0, -bottomH), ImGuiChildFlags_Borders);
     if (a.opened) {
         const char* filters[] = {"Tất cả", "Chưa dịch", "Đã dịch", "Lỗi tag",
-                                 "Nghi chưa dịch (trùng gốc)", "Dài bất thường", "Dịch không nhất quán"};
+                                 "Nghi chưa dịch (trùng gốc)", "Dài bất thường", "Dịch không nhất quán",
+                                 "Mất in nghiêng (chỉ thẩm mỹ)"};
         ImGui::SetNextItemWidth(210);
-        ImGui::Combo("##filter", &a.filter, filters, 7);
+        ImGui::Combo("##filter", &a.filter, filters, 8);
         ImGui::SameLine();
         if (ImGui::Button("QA")) a.run_qa();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Đếm lỗi chất lượng");
@@ -595,13 +615,13 @@ static void draw(App& a) {
         ImGui::InputTextWithHint("##search", "Tìm trong bản gốc / bản dịch / key...", &a.search);
 
         if (a.showQa) {
-            const int counts[] = {a.qaTag, a.qaCopy, a.qaLength, a.qaInconsistent};
-            const char* labels[] = {"Lỗi tag", "Nghi chưa dịch", "Dài bất thường", "Không nhất quán"};
-            for (int k = 0; k < 4; k++) {
+            const int counts[] = {a.qaTag, a.qaCopy, a.qaLength, a.qaInconsistent, a.qaStyle};
+            const char* labels[] = {"Lỗi tag", "Nghi chưa dịch", "Dài bất thường", "Không nhất quán", "Mất in nghiêng"};
+            for (int k = 0; k < 5; k++) {
                 ImGui::PushID(k);
                 std::string l = std::string(labels[k]) + ": " + std::to_string(counts[k]);
                 ImGui::BeginDisabled(counts[k] == 0);
-                if (ImGui::SmallButton(l.c_str())) a.filter = 3 + k;  // filter ids 3..6, same order
+                if (ImGui::SmallButton(l.c_str())) a.filter = 3 + k;  // filter ids 3..7, same order
                 ImGui::EndDisabled();
                 ImGui::PopID();
                 ImGui::SameLine();
@@ -679,7 +699,7 @@ static void draw(App& a) {
             if (ImGui::Button("Đóng", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
-        if (!a.search.empty()) {
+        if (!a.search.empty() || a.filter == 3 || a.filter == 7) {
             ImGui::BeginDisabled(a.busy || rows.empty() || (a.engine == 1 && !a.serverReady));
             std::string label = "Dịch " + std::to_string(rows.size()) + " dòng đang lọc";
             if (ImGui::Button(label.c_str(), ImVec2(-1, 0)))
@@ -689,7 +709,7 @@ static void draw(App& a) {
                 });
             ImGui::EndDisabled();
             ImGui::TextWrapped(
-                "Chỉ dịch các dòng đang hiện ở bảng dưới (theo bộ lọc + ô tìm kiếm) và còn trống - hợp để "
+                "Chỉ dịch các dòng đang hiện ở bảng dưới (theo bộ lọc + ô tìm kiếm) còn trống hoặc lỗi tag - hợp để "
                 "dịch thử vài dòng menu dễ thấy (Start, Settings, Back...) thay vì dịch cả game.");
         }
         float editorH = a.selected >= 0 ? 170.0f : 0.0f;
@@ -814,12 +834,14 @@ static void draw(App& a) {
 
     // ---- progress + log
     if (a.busy && a.jobName == "Tải" && a.dlTotal > 0) {
-        char buf[96];
-        snprintf(buf, sizeof buf, "Đang tải %.0f / %.0f MB", a.dlDone / 1048576.0, a.dlTotal / 1048576.0);
+        char buf[160];
+        snprintf(buf, sizeof buf, "Đang tải %.0f / %.0f MB  %s", a.dlDone / 1048576.0, a.dlTotal / 1048576.0,
+                 eta_text(a.eta.update(a.dlDone, a.dlTotal)).c_str());
         ImGui::ProgressBar((float)((double)a.dlDone / (double)a.dlTotal), ImVec2(-1, 0), buf);
     } else if (a.busy && a.jobName == "Dịch" && a.total > 0) {
-        char buf[64];
-        snprintf(buf, sizeof buf, "Đang dịch %d / %d", a.done.load(), a.total.load());
+        char buf[128];
+        snprintf(buf, sizeof buf, "Đang dịch %d / %d  %s", a.done.load(), a.total.load(),
+                 eta_text(a.eta.update((uint64_t)a.done.load(), (uint64_t)a.total.load())).c_str());
         ImGui::ProgressBar((float)a.done / (float)a.total, ImVec2(-1, 0), buf);
     } else if (a.busy) {
         ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(-1, 0), (a.jobName + "...").c_str());
@@ -900,6 +922,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+        // ImGui redraws every frame; don't burn GPU while minimized, and drop to ~10 fps when the window
+        // isn't focused (progress/log still update). Any input wakes the loop immediately.
+        if (IsIconic(hwnd)) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
+            continue;
+        }
+        if (GetForegroundWindow() != hwnd) MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
         if (g_resizeW && g_resizeH) {
             cleanup_rtv();
             g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);

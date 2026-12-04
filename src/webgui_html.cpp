@@ -121,6 +121,7 @@ const char* kIndexHtml = R"HTML(<!doctype html>
       <div id="gameInfo" class="mut">Chưa mở game.</div>
       <button class="full" onclick="post('/api/scan')" data-need>Quét lại game</button>
       <button class="full primary" onclick="translate('untranslated')" data-need data-tr>Dịch các dòng chưa dịch</button>
+      <button class="full" onclick="translate('tagerr')" data-need data-tr title="Dịch lại những dòng bị mất/hỏng tag ({i}, &lt;color&gt;, {0}...). Bấm thêm lần nữa có thể cứu thêm vài dòng.">Dịch lại các dòng lỗi tag</button>
       <button class="full" onclick="confirmAll()" data-need data-tr>Dịch lại TẤT CẢ</button>
       <button class="full primary" style="padding:10px" onclick="post('/api/inject')" data-need>GHI VÀO GAME</button>
       <button class="full" id="btnCulture" onclick="post('/api/unreal-culture')" style="display:none" data-need>Ép Culture=vi</button>
@@ -162,7 +163,7 @@ const char* kIndexHtml = R"HTML(<!doctype html>
           <span id="modelStatus" class="pill">Model: chưa chạy</span>
           <button id="btnServer" onclick="toggleServer()">Bật model</button>
         </div>
-        <label class="hint"><input type="checkbox" id="ctx" onchange="saveEngine()"> Dịch theo ngữ cảnh (đưa 3 câu trước làm ngữ cảnh — hội thoại mượt hơn, chậm hơn chút)</label>
+        <label class="hint"><input type="checkbox" id="ctx" onchange="saveEngine()"> Dịch theo ngữ cảnh (đưa 3 câu trước làm ngữ cảnh — hội thoại mượt hơn nhưng chậm hơn nhiều: phải dịch từng câu một, tắt thì dịch 4 câu song song)</label>
         <div id="modelMissingBox" style="display:none">
           <div class="warn">Chưa có model trên máy.</div>
           <button class="full" onclick="post('/api/model-check')">Tải model...</button>
@@ -206,6 +207,7 @@ const char* kIndexHtml = R"HTML(<!doctype html>
           <option value="4">Nghi chưa dịch (trùng gốc)</option>
           <option value="5">Dài bất thường</option>
           <option value="6">Dịch không nhất quán</option>
+          <option value="7">Mất in nghiêng (chỉ thẩm mỹ)</option>
         </select>
         <button onclick="runQA()" title="Đếm lỗi chất lượng">QA</button>
         <button onclick="openConsistency()" title="Gộp các cách dịch khác nhau của cùng câu gốc">Đồng nhất</button>
@@ -284,7 +286,8 @@ async function runQA(){
     chip('Lỗi tag',q.tag,3,'err')+
     chip('Nghi chưa dịch',q.copy,4,'warn')+
     chip('Dài bất thường',q.length,5,'warn')+
-    chip('Không nhất quán',q.inconsistent,6,'warn');
+    chip('Không nhất quán',q.inconsistent,6,'warn')+
+    chip('Mất in nghiêng',q.style,7,'mut');
   $('qaBar').style.display='flex';
 }
 async function doReplace(preview){
@@ -296,7 +299,7 @@ async function doReplace(preview){
   else { $('rfInfo').innerHTML=`<span class="ok">Đã thay ${j.occurrences} chỗ / ${j.changed} dòng.</span>`; loadEntries(); refreshState(); }
 }
 function saveEngine(){
-  post('/api/engine',{engine:+$('engine').value,port:+$('port').value,context:$('ctx')?$('ctx').checked:true,serverExe:$('serverExe').value,model:$('model').value});
+  post('/api/engine',{engine:+$('engine').value,port:+$('port').value,context:$('ctx')?$('ctx').checked:false,serverExe:$('serverExe').value,model:$('model').value});
 }
 async function importCsv(inp){
   const f=inp.files[0]; if(!f)return; const text=await f.text(); inp.value='';
@@ -357,7 +360,7 @@ async function loadEntries(off){
     tr.append(k,en,vd); tb.appendChild(tr);
   }
   $('pageInfo').textContent=`${lastTotal?offset+1:0}–${Math.min(offset+pageSize,lastTotal)} / ${lastTotal}`;
-  $('btnTrRows').style.display=$('search').value?'':'none';
+  $('btnTrRows').style.display=($('search').value||f==='3'||f==='7')?'':'none';
 }
 
 function human(b){ b=+b; if(b>=1<<30)return (b/1073741824).toFixed(2)+' GB'; return (b/1048576).toFixed(0)+' MB'; }
@@ -367,10 +370,10 @@ function applyState(s){
   // path
   if(document.activeElement!==$('path') && s.path && !$('path').value) $('path').value=s.path;
   // job
-  $('jobBadge').textContent=s.busy?('⏳ '+s.jobName+(s.total?` ${s.done}/${s.total}`:'')):'';
+  $('jobBadge').textContent=s.busy?('⏳ '+s.jobName+(s.total?` ${s.done}/${s.total}`:'')+(s.etaText?' · '+s.etaText:'')):'';
   $('btnStop').style.display=s.busy?'':'none';
   const jp=$('jobProgress'); jp.style.display=(s.busy&&s.total)?'':'none';
-  if(s.busy&&s.total){ $('jobBar').style.width=(100*s.done/s.total)+'%'; $('jobText').textContent=`${s.done}/${s.total}`; }
+  if(s.busy&&s.total){ $('jobBar').style.width=(100*s.done/s.total)+'%'; $('jobText').textContent=`${s.done}/${s.total}`+(s.etaText?` — ${s.etaText}`:''); }
   document.querySelectorAll('[data-need]').forEach(b=>b.disabled=!s.opened||s.busy);
   const trDis=s.busy||(s.engine==1&&!s.serverReady);
   document.querySelectorAll('[data-tr]').forEach(b=>b.disabled=!s.opened||trDis);
@@ -404,7 +407,7 @@ function applyState(s){
     $('btnDownload').disabled=!!s.plan.error||s.busy;
     const dt=+s.plan.dlTotal||+s.plan.total||0, dd=+s.plan.dlDone||0;
     $('dlBar').style.width=(dt?100*dd/dt:0)+'%';
-    $('dlText').textContent=dt?`${human(dd)} / ${human(dt)}`:'';
+    $('dlText').textContent=dt?`${human(dd)} / ${human(dt)}`+(s.busy&&s.etaText?` — ${s.etaText}`:''):'';
   } else $('planBox').style.display='none';
 
   // game info
@@ -498,9 +501,9 @@ function renderCompact(){
      </svg>
      <div class="big" style="margin-top:4px">${tr} <small>/ ${tot} dòng</small></div></div>`;
   if(s.busy){ h+=`<div class="progress" style="margin-top:14px"><div style="width:${s.total?100*s.done/s.total:0}%"></div></div>
-     <div class="hint" style="text-align:center;margin-top:6px">${s.jobName} ${s.total?s.done+'/'+s.total:''}</div>`; }
+     <div class="hint" style="text-align:center;margin-top:6px">${s.jobName} ${s.total?s.done+'/'+s.total:''}${s.etaText?' — '+s.etaText:''}</div>`; }
   if(qa){ const row=(l,n,cls)=>`<div class="cw-stat"><span class="mut">${l}</span><b class="${n>0?cls:'mut'}">${n}</b></div>`;
-    h+=`<hr class="cw-rule">`+row('Lỗi tag',qa.tag,'err')+row('Nghi chưa dịch',qa.copy,'warn')+row('Dài bất thường',qa.length,'warn')+row('Không nhất quán',qa.inconsistent,'warn'); }
+    h+=`<hr class="cw-rule">`+row('Lỗi tag',qa.tag,'err')+row('Nghi chưa dịch',qa.copy,'warn')+row('Dài bất thường',qa.length,'warn')+row('Không nhất quán',qa.inconsistent,'warn')+row('Mất in nghiêng',qa.style,'mut'); }
   h+=`<hr class="cw-rule"><div class="hint" style="margin-bottom:8px">Engine: ${s.engine==1?('Model local — '+(s.serverReady?'đang chạy':'chưa chạy')):'Google'}</div><div class="cw-actions">`;
   const trDis=(s.busy||(s.engine==1&&!s.serverReady))?'disabled':'';
   h+=`<button class="primary" ${trDis} onclick="translate('untranslated')">Dịch các dòng chưa dịch</button>`;

@@ -34,6 +34,7 @@ extern char** environ;
 #include <vector>
 
 #include "downloader.h"
+#include "eta.h"
 #include "json.h"
 #include "platform.h"
 #include "probe.h"
@@ -52,6 +53,7 @@ struct WebApp {
     std::atomic<bool> busy{false}, stop{false};
     std::atomic<int> done{0}, total{0};
     std::string jobName;
+    Eta eta;
 
     std::mutex logMu;
     std::vector<std::string> logLines;
@@ -77,7 +79,7 @@ struct WebApp {
 
     fs::path appDir;
 
-    bool context = true;  // local engine: feed recent lines as context
+    bool context = false;  // local engine: feed recent lines as context (off: faster, parallel)
     EngineConfig engine_config() const {
         EngineConfig c;
         c.kind = engine == 1 ? EngineConfig::Local : EngineConfig::Google;
@@ -101,6 +103,7 @@ struct WebApp {
         done = 0;
         total = 0;
         jobName = name;
+        eta.reset();
         job = std::thread([this, fn] {
             try {
                 fn();
@@ -171,10 +174,11 @@ struct WebApp {
         DWORD code = 0;
         return GetExitCodeProcess(serverProc.hProcess, &code) && code == STILL_ACTIVE;
     }
+    // -np 4: four slots for translate_parallel; -c is split across slots, so 8192 = 2048 tokens each
     void start_server() {
         if (server_running()) return;
         std::wstring cmd = L"\"" + u8path(serverExe).wstring() + L"\" -m \"" + u8path(modelPath).wstring() +
-                           L"\" -ngl 99 -c 4096 --host 127.0.0.1 --port " + std::to_wstring(port);
+                           L"\" -ngl 99 -c 8192 -np 4 --host 127.0.0.1 --port " + std::to_wstring(port);
         STARTUPINFOW si{sizeof si};
         std::wstring dir = u8path(serverExe).parent_path().wstring();
         PROCESS_INFORMATION pi{};
@@ -197,10 +201,11 @@ struct WebApp {
         }
 #else
     bool server_running() const { return serverPid > 0 && kill(serverPid, 0) == 0; }
+    // -np 4: four slots for translate_parallel; -c is split across slots, so 8192 = 2048 tokens each
     void start_server() {
         if (server_running()) return;
         std::string se = serverExe, mp = modelPath, ps = std::to_string(port);
-        std::vector<std::string> a = {se, "-m", mp, "-ngl", "99", "-c", "4096", "--host", "127.0.0.1", "--port", ps};
+        std::vector<std::string> a = {se, "-m", mp, "-ngl", "99", "-c", "8192", "-np", "4", "--host", "127.0.0.1", "--port", ps};
         std::vector<char*> argv;
         for (auto& s : a) argv.push_back(const_cast<char*>(s.c_str()));
         argv.push_back(nullptr);
@@ -286,6 +291,15 @@ static Json state_json(WebApp& a) {
     j["jobName"] = Json(a.jobName);
     j["done"] = Json(a.done.load());
     j["total"] = Json(a.total.load());
+    {
+        // seconds left for the running job (-1 unknown); downloads count bytes, translation counts lines
+        bool dl = a.busy && a.jobName == "Tải";
+        int eta = !a.busy ? -1
+                  : dl    ? a.eta.update(a.dlDone, a.dlTotal)
+                          : a.eta.update((uint64_t)a.done.load(), (uint64_t)a.total.load());
+        j["eta"] = Json(eta);
+        j["etaText"] = Json(eta_text(eta));
+    }
     j["opened"] = Json(a.opened);
     j["path"] = Json(a.path);
     j["engine"] = Json(a.engine);
@@ -551,7 +565,7 @@ static void handle(sock_t fd, const Req& req) {
     }
     if (p == "/api/qa") {
         Json j = Json::object();
-        int translated = 0, untranslated = 0, tag = 0, copy = 0, length = 0, inconsistent = 0;
+        int translated = 0, untranslated = 0, tag = 0, copy = 0, length = 0, inconsistent = 0, style = 0;
         if (a.opened) {
             std::lock_guard<std::mutex> lk(a.proj.mu);
             std::vector<char> inc = qa_inconsistent_mask(a.proj.entries);
@@ -560,6 +574,7 @@ static void handle(sock_t fd, const Req& req) {
                 if (e.vi.empty()) { untranslated++; continue; }
                 translated++;
                 if (qa_tag_error(e)) tag++;
+                if (qa_style_lost(e)) style++;
                 if (qa_copy(e)) copy++;
                 if (qa_length(e)) length++;
                 if (i < inc.size() && inc[i]) inconsistent++;
@@ -571,6 +586,7 @@ static void handle(sock_t fd, const Req& req) {
         j["copy"] = Json(copy);
         j["length"] = Json(length);
         j["inconsistent"] = Json(inconsistent);
+        j["style"] = Json(style);
         send_json(fd, j);
         return;
     }
@@ -606,6 +622,15 @@ static void handle(sock_t fd, const Req& req) {
                     a.proj.reload_glossary();
                     a.proj.translate(true, a.stop, a.done, a.total, a.logger(), a.engine_config());
                 });
+            } else if (mode == "tagerr") {
+                std::vector<int> rows = a.proj.tag_error_rows();
+                if (rows.empty()) a.log("Không có dòng nào lỗi tag.");
+                else
+                    a.run("Dịch", [&a, rows] {
+                        a.log("Dịch lại " + std::to_string(rows.size()) + " dòng lỗi tag...");
+                        a.proj.reload_glossary();
+                        a.proj.translate_rows(rows, a.stop, a.done, a.total, a.logger(), a.engine_config());
+                    });
             } else if (mode == "rows") {
                 std::vector<int> rows;
                 if (auto r = in.find("rows"))

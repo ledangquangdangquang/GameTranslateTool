@@ -37,6 +37,11 @@ private:
     std::optional<std::string> translate_line(const std::string& text);  // tags left in the line: whole, then pieces
     std::optional<std::string> engine(const std::string& text, double temperature = 0.7);
     std::string translate_branches(const std::string& placeholder);  // SmartFormat {X:plural:card|cards}
+    // Put dropped style pairs ({i}..{/i}) back into a translation made without them; "" when not all fit.
+    std::string restore_style(const std::string& src, const std::string& tr);
+    // Last try for a line whose {i}..{/i} the model keeps dropping: pin each stressed phrase's translation
+    // with Hy-MT2's terminology prompt so the model uses (and usually marks) that exact word.
+    std::optional<std::string> translate_pinned(const std::string& text);
     std::map<std::string, std::string> branchCache_;
     Glossary g_;
     EngineConfig eng_;
@@ -44,13 +49,15 @@ private:
     std::string from_, to_;
     std::vector<std::pair<std::string, std::string>> terms_;  // longest first
     std::vector<std::pair<std::string, std::string>> context_;  // prior dialogue lines (local, context mode)
+    std::vector<std::pair<std::string, std::string>> pinned_;  // (en, vi) reference terms for the next engine() calls
 };
 
 std::optional<std::string> google_translate(const std::string& text, const std::string& from, const std::string& to);
 // Hy-MT style prompt through llama-server /v1/chat/completions on localhost.
 std::optional<std::string> local_translate(const std::string& text, const std::string& to, int port,
                                            double temperature = 0.7,
-                                           const std::vector<std::pair<std::string, std::string>>& context = {});
+                                           const std::vector<std::pair<std::string, std::string>>& context = {},
+                                           const std::vector<std::pair<std::string, std::string>>& terms = {});
 bool local_server_ready(int port);  // GET /health == 200
 
 struct HttpResult {
@@ -67,3 +74,9 @@ bool same_tags(const std::string& a, const std::string& b);
 // same_tags, plus no stray bracket characters ({Sát thương}, [3]) and no CJK/Hangul/Thai/Cyrillic
 // word the source doesn't have; what a translation must pass to be kept
 bool translation_ok(const std::string& src, const std::string& out);
+// Fails translation_ok only because paired style tags ({i}..{/i}, <b>..</b>) or pauses were dropped whole:
+// the line still shows (without italics) - cosmetic, unlike a lost {0}/[name] or a broken tag.
+bool style_lost_only(const std::string& src, const std::string& out);
+// When style_lost_only: the source's pairs appended empty at the end ("... vàng.{i}{/i}") so every tag
+// is there; otherwise `out` unchanged.
+std::string append_lost_style(const std::string& src, const std::string& out);

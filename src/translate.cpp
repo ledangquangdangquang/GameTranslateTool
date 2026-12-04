@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <set>
 #include <thread>
 
 #include "bytes.h"
@@ -394,6 +395,70 @@ static std::string drop_style(const std::string& s) {
     return t;
 }
 
+// Brace style tags ({i}..{/i}, {b}, {size=+10}...) shown to the model as HTML (<i>..</i>): Hy-MT2 keeps
+// HTML markup far more often (measured on a Ren'Py game, 40 lines with {i}: 10 kept as braces, 16-19 as
+// HTML). Returns (brace tag, html tag) for every style tag; empty when the line already uses < > or has
+// none, so the mapping back is unambiguous.
+static std::vector<std::pair<std::string, std::string>> brace_style_tags(const std::string& s) {
+    std::vector<std::pair<std::string, std::string>> m;
+    if (s.find_first_of("<>") != std::string::npos) return m;
+    std::vector<std::string> tags;
+    std::set<std::string> closed;  // names with a {/name}: only real pairs, never a value like {name}
+    for (auto [a, b] : tag_spans(s)) {
+        tags.push_back(s.substr(a, b - a));
+        TagKind k = tag_kind(tags.back());
+        if (tags.back()[0] == '{' && k.closer && !k.name.empty()) closed.insert(k.name);
+    }
+    for (auto& t : tags) {
+        TagKind k = tag_kind(t);
+        if (t[0] != '{' || k.smart || !closed.count(k.name)) continue;
+        m.push_back({t, "<" + t.substr(1, t.size() - 2) + ">"});
+    }
+    return m;
+}
+static std::string swap_tags(std::string s, const std::vector<std::pair<std::string, std::string>>& m, bool toHtml) {
+    for (auto& [brace, html] : m) {
+        const std::string& from = toHtml ? brace : html;
+        const std::string& to = toHtml ? html : brace;
+        for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size())) s.replace(p, from.size(), to);
+    }
+    return s;
+}
+
+// The style pairs drop_style removes, as (open tag, inner text, close tag) - only plain inner text.
+struct StylePair { std::string open, inner, close; };
+static std::vector<StylePair> style_pairs(const std::string& s) {
+    std::vector<StylePair> out;
+    auto spans = tag_spans(s);
+    for (size_t i = 0; i + 1 < spans.size(); i++) {
+        std::string t = s.substr(spans[i].first, spans[i].second - spans[i].first);
+        std::string c = s.substr(spans[i + 1].first, spans[i + 1].second - spans[i + 1].first);
+        TagKind k = tag_kind(t), ck = tag_kind(c);
+        if (k.closer || k.smart || k.name.empty() || pause_tag(t) || !ck.closer || ck.name != k.name || c[0] != t[0])
+            continue;
+        out.push_back({t, s.substr(spans[i].second, spans[i + 1].first - spans[i].second), c});
+        i++;
+    }
+    return out;
+}
+
+// whole-word, case-insensitive position of `w` in `s` when it occurs exactly once (npos otherwise)
+static size_t unique_word(const std::wstring& s, const std::wstring& w) {
+    if (w.empty()) return std::wstring::npos;
+    std::wstring ls = s, lw = w;
+    CharLowerBuffW(ls.data(), (DWORD)ls.size());  // Win32 / platform shim: handles Vietnamese capitals
+    CharLowerBuffW(lw.data(), (DWORD)lw.size());
+    auto wc = [](wchar_t c) { return IsCharAlphaW(c) || (c >= L'0' && c <= L'9'); };
+    size_t found = std::wstring::npos;
+    for (size_t p = ls.find(lw); p != std::wstring::npos; p = ls.find(lw, p + 1)) {
+        bool l = p == 0 || !wc(ls[p - 1]), r = p + lw.size() >= ls.size() || !wc(ls[p + lw.size()]);
+        if (!l || !r) continue;
+        if (found != std::wstring::npos) return std::wstring::npos;  // ambiguous: "là" twice
+        found = p;
+    }
+    return found;
+}
+
 // What must survive translation: tags as they are, but for a SmartFormat placeholder only its head,
 // branch count and the tags inside each branch (the branch text itself gets translated).
 static std::string tag_shape(const std::string& t);
@@ -449,14 +514,41 @@ static int empty_pairs(const std::string& s) {
     return n;
 }
 
+// {i}..{/i} / <b>..</b> pairs holding no letter: "bạn nên bị ăn thịt… {i}…{/i}" - the model wrapped the
+// ellipsis instead of the word
+static int wordless_style_pairs(const std::string& s) {
+    int n = 0;
+    for (auto& p : style_pairs(s)) {
+        if (p.inner.empty()) continue;  // "{i}{/i}" shows nothing: append_lost_style's deliberate filler
+        bool letter = false;
+        for (wchar_t c : widen(p.inner)) letter = letter || IsCharAlphaW(c) || (c >= L'0' && c <= L'9');
+        n += !letter;
+    }
+    return n;
+}
+
 bool translation_ok(const std::string& src, const std::string& out) {
     if (!same_tags(src, out) || empty_pairs(out) > empty_pairs(src)) return false;
+    if (wordless_style_pairs(out) > wordless_style_pairs(src)) return false;
     for (char c : std::string("{}[]<>"))
         if (std::count(src.begin(), src.end(), c) != std::count(out.begin(), out.end(), c)) return false;
     std::wstring ws = widen(src);
     for (wchar_t c : widen(out))
         if (foreign_script(c) && ws.find(c) == std::wstring::npos) return false;
     return true;
+}
+
+bool style_lost_only(const std::string& src, const std::string& out) {
+    if (translation_ok(src, out)) return false;
+    std::string plain = drop_style(src);
+    return plain != src && translation_ok(plain, out);
+}
+
+std::string append_lost_style(const std::string& src, const std::string& out) {
+    if (!style_lost_only(src, out)) return out;
+    std::string res = out;
+    for (auto& p : style_pairs(src)) res += p.open + p.close;  // empty pair: shows nothing, tags balance
+    return translation_ok(src, res) ? res : out;
 }
 
 // translation_ok, then drop the Markdown-style "  \n" the model likes to add
@@ -751,7 +843,8 @@ bool local_server_ready(int port) {
 }
 
 std::optional<std::string> local_translate(const std::string& text, const std::string& to, int port, double temperature,
-                                           const std::vector<std::pair<std::string, std::string>>& context) {
+                                           const std::vector<std::pair<std::string, std::string>>& context,
+                                           const std::vector<std::pair<std::string, std::string>>& terms) {
     auto make_prompt = [&](const std::string& t) {
         return std::string("Translate the following text into ") + lang_name(to) +
                ". Note that you should only output the translated result without any additional "
@@ -766,7 +859,13 @@ std::optional<std::string> local_translate(const std::string& text, const std::s
     }
     Json msg = Json::object();
     msg["role"] = Json("user");
-    msg["content"] = Json(make_prompt(text));
+    std::string content = make_prompt(text);
+    if (!terms.empty()) {  // Hy-MT2's terminology-intervention prompt (model card)
+        std::string ref = "Reference the following translations:\n";
+        for (auto& [en, vi] : terms) ref += "`" + en + "` translates to `" + vi + "`\n";
+        content = ref + "\n" + content;
+    }
+    msg["content"] = Json(content);
     msgs.push(msg);
     Json req = Json::object();
     req["messages"] = msgs;
@@ -972,7 +1071,7 @@ std::optional<std::string> Translator::engine(const std::string& text, double te
     if (eng_.kind == EngineConfig::Local) {
         bool caps = all_upper(text);
         r = local_translate(caps ? sentence_case(text) : text, to_, eng_.port, temperature,
-                            eng_.context ? context_ : std::vector<std::pair<std::string, std::string>>{});
+                            eng_.context ? context_ : std::vector<std::pair<std::string, std::string>>{}, pinned_);
         if (r && caps) r = recase(*r, true);
     } else {
         r = google_translate(text, from_, to_);
@@ -1026,10 +1125,96 @@ std::optional<std::string> Translator::translate(const std::string& text) {
     }
     if (auto r = translate_line(text)) return r;
     if (netFail_) return std::nullopt;
-    // style tags the model could not keep: the translation without them beats the English line
+    // style tags the model could not keep: translate without them, then try to put them back; failing
+    // that, the translation without italics/colour still beats the English line
     std::string plain = drop_style(text);
-    if (plain != text && has_ascii_letter(plain)) return translate_line(plain);
-    return std::nullopt;
+    if (plain == text || !has_ascii_letter(plain)) return std::nullopt;
+    if (auto p = translate_pinned(text)) return p;
+    if (netFail_) return std::nullopt;
+    auto r = translate_line(plain);
+    if (!r) return r;
+    std::string styled = restore_style(text, *r);
+    return styled.empty() ? append_lost_style(text, *r) : styled;
+}
+
+std::optional<std::string> Translator::translate_pinned(const std::string& text) {
+    if (eng_.kind != EngineConfig::Local) return std::nullopt;
+    auto pairs = style_pairs(text);
+    if (pairs.empty()) return std::nullopt;
+    std::vector<std::pair<std::string, std::string>> pins;
+    for (auto& p : pairs) {
+        if (!has_ascii_letter(p.inner) || !find_tags(p.inner).empty()) return std::nullopt;
+        auto w = engine(p.inner, 0.2);
+        if (!w) return std::nullopt;
+        std::string v = *w;
+        const std::string trim = " \t.,!?;:\"'";
+        size_t a = v.find_first_not_of(trim), b = v.find_last_not_of(trim);
+        if (a == std::string::npos) return std::nullopt;
+        pins.push_back({p.inner, v.substr(a, b - a + 1)});
+    }
+    auto html = brace_style_tags(text);
+    std::optional<std::string> last;
+    pinned_ = pins;
+    for (double temp : {0.7, 0.2}) {
+        auto r = engine(swap_tags(text, html, true), temp);
+        if (!r) break;
+        last = swap_tags(*r, html, false);
+        if (accept_translation(text, *last)) break;
+    }
+    pinned_.clear();
+    if (!last) return std::nullopt;
+    if (accept_translation(text, *last)) return fix_caps(text, *last);
+    // tags still dropped, but the pinned words are now in the sentence: wrap them
+    std::string styled = restore_style(text, drop_style(*last));
+    if (styled.empty()) return std::nullopt;
+    return fix_caps(text, styled);
+}
+
+std::string Translator::restore_style(const std::string& src, const std::string& tr) {
+    auto pairs = style_pairs(src);
+    if (pairs.empty()) return "";
+    auto done = [&](const std::string& out) { return translation_ok(src, out) ? out : std::string(); };
+    // 1) the model often marks the stressed words with quotes instead ("bạn nên bị “ăn thịt”"): when the
+    //    source has no quotes and the translation has exactly one quoted run per pair, those are them
+    // ('free time' in single quotes would come back in “” too and be taken for the stressed word)
+    bool quoted = src.find('"') != std::string::npos || src.find("\xE2\x80\x9C") != std::string::npos ||
+                  src.find(" '") != std::string::npos || src.find("\xE2\x80\x98") != std::string::npos ||
+                  src[0] == '\'';
+    if (!quoted) {
+        const std::string oq = "\xE2\x80\x9C", cq = "\xE2\x80\x9D";
+        std::vector<std::pair<size_t, size_t>> q;  // [open quote, close quote]
+        for (size_t a = tr.find(oq); a != std::string::npos; a = tr.find(oq, a + 1)) {
+            size_t b = tr.find(cq, a + oq.size());
+            if (b == std::string::npos) break;
+            q.push_back({a, b});
+            a = b;
+        }
+        if (q.size() == pairs.size()) {
+            std::string out = tr;
+            for (size_t i = q.size(); i-- > 0;) {
+                auto [a, b] = q[i];
+                out.replace(a, b + cq.size() - a, pairs[i].open + tr.substr(a + oq.size(), b - a - oq.size()) + pairs[i].close);
+            }
+            if (auto ok = done(out); !ok.empty()) return ok;
+        }
+    }
+    // 2) translate each stressed phrase alone and wrap it where it occurs exactly once in the translation
+    //    (ambiguous short words like "là" are left alone - a wrong word in italics is worse than none)
+    std::wstring out = widen(tr);
+    for (auto& p : pairs) {
+        if (!has_ascii_letter(p.inner) || !find_tags(p.inner).empty()) return "";
+        auto w = engine(p.inner, 0.2);
+        if (!w) return "";
+        std::wstring ww = widen(*w);
+        const std::wstring trim = L" \t.,!?;:…\"“”'";
+        size_t a = ww.find_first_not_of(trim), b = ww.find_last_not_of(trim);
+        if (a == std::wstring::npos) return "";
+        ww = ww.substr(a, b - a + 1);
+        size_t at = unique_word(out, ww);
+        if (at == std::wstring::npos) return "";
+        out = out.substr(0, at) + widen(p.open) + out.substr(at, ww.size()) + widen(p.close) + out.substr(at + ww.size());
+    }
+    return done(narrow(out));
 }
 
 std::optional<std::string> Translator::translate_line(const std::string& text) {
@@ -1050,9 +1235,11 @@ std::optional<std::string> Translator::translate_line(const std::string& text) {
             auto newlines = [](const std::string& s) { return std::count(s.begin(), s.end(), '\n'); };
             // sampling is random: a dropped {0}, or a collapsed multi-line box text, usually comes back
             // clean on a retry at low temperature
+            auto html = brace_style_tags(text);  // {i}..{/i} sent as <i>..</i>, mapped back after
             for (double temp : {0.7, 0.2, 0.2}) {
-                auto r = engine(text, temp);
+                auto r = engine(swap_tags(text, html, true), temp);
                 if (!r) return std::nullopt;  // server unreachable: no point retrying
+                *r = swap_tags(*r, html, false);
                 if (accept_translation(text, *r) &&
                     (text.find("\\n") == std::string::npos) == (r->find("\\n") == std::string::npos) &&
                     newlines(text) == newlines(*r))

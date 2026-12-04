@@ -1245,6 +1245,72 @@ int Project::translated_count() const {
 }
 
 // ------------------------------------------------------------------ translate
+// Local engine without context mode: lines don't depend on each other, so kLocalWorkers requests run at
+// once. llama-server is started with the same number of slots (-np), which batches them on the GPU -
+// several times the throughput of one-at-a-time for almost no extra latency per line. Context mode
+// stays sequential (each line needs the previous translations). A server started outside the app with
+// one slot still works, the requests just queue.
+const int kLocalWorkers = 4;
+
+// Each distinct source line is translated once and copied to every entry with that text.
+static int translate_parallel(Project& p, const std::vector<size_t>& todo,
+                              const std::unordered_map<std::string, std::string>& cache, std::atomic<bool>& stop,
+                              std::atomic<int>& done, const LogFn& log, const EngineConfig& engine) {
+    std::vector<std::string> uniq;
+    std::unordered_map<std::string, std::vector<size_t>> who;
+    {
+        std::lock_guard<std::mutex> lk(p.mu);
+        for (size_t i : todo) {
+            const std::string& en = p.entries[i].en;
+            auto c = cache.find(en);
+            if (c != cache.end()) {
+                p.entries[i].vi = c->second == en ? "" : c->second;
+                done++;
+                continue;
+            }
+            auto& v = who[en];
+            if (v.empty()) uniq.push_back(en);
+            v.push_back(i);
+        }
+    }
+    log("Dich song song " + std::to_string(kLocalWorkers) + " luong (" + std::to_string(uniq.size()) +
+        " cau khac nhau).");
+    std::atomic<size_t> next{0};
+    std::atomic<int> failed{0};
+    std::mutex saveMu;
+    auto lastSave = std::chrono::steady_clock::now();
+    auto worker = [&] {
+        try {
+            Translator tr(p.glossary, engine);
+            for (size_t k; !stop && (k = next++) < uniq.size();) {
+                const std::string& en = uniq[k];
+                std::optional<std::string> vi = tr.translate(en);
+                const std::vector<size_t>& idx = who.find(en)->second;  // read-only after setup
+                if (!vi) {
+                    failed++;
+                    log("  ! khong dich duoc (" + tr.last_error() + "): " + en.substr(0, 60));
+                } else {
+                    std::lock_guard<std::mutex> lk(p.mu);
+                    for (size_t i : idx) p.entries[i].vi = *vi == en ? "" : *vi;
+                }
+                done += (int)idx.size();
+                std::unique_lock<std::mutex> sl(saveMu, std::try_to_lock);
+                if (sl && std::chrono::steady_clock::now() - lastSave > std::chrono::seconds(10)) {
+                    p.save();
+                    lastSave = std::chrono::steady_clock::now();
+                }
+            }
+        } catch (const std::exception& e) {
+            log(std::string("LOI luong dich: ") + e.what());
+            stop = true;
+        }
+    };
+    std::vector<std::thread> ts;
+    for (int w = 0; w < kLocalWorkers; w++) ts.emplace_back(worker);
+    for (auto& t : ts) t.join();
+    return failed;
+}
+
 void Project::translate(bool all, std::atomic<bool>& stop, std::atomic<int>& done, std::atomic<int>& total,
                         const LogFn& log, EngineConfig engine) {
     if (engine.kind == EngineConfig::Local && !local_server_ready(engine.port)) {
@@ -1271,6 +1337,9 @@ void Project::translate(bool all, std::atomic<bool>& stop, std::atomic<int>& don
     // rolling window of recent (source, translation) pairs for context mode (local engine)
     bool useCtx = engine.kind == EngineConfig::Local && engine.context;
     std::vector<std::pair<std::string, std::string>> ctx;
+    if (engine.kind == EngineConfig::Local && !useCtx)
+        failed = translate_parallel(*this, todo, cache, stop, done, log, engine);
+    else
     for (size_t i : todo) {
         if (stop) break;
         std::string en;
@@ -1325,13 +1394,19 @@ void Project::translate_rows(const std::vector<int>& indices, std::atomic<bool>&
         std::unordered_set<int> wanted(indices.begin(), indices.end());
         for (size_t i = 0; i < entries.size(); i++) {
             bool srcOn = entries[i].src < 0 || sources[entries[i].src].enabled;
-            if (wanted.count((int)i) && srcOn && entries[i].vi.empty()) todo.push_back(i);
-            else if (!entries[i].vi.empty()) cache.emplace(entries[i].en, entries[i].vi);
+            // a translation that lost/broke tags is re-translated like an empty one ("Dịch lại các dòng
+            // lỗi tag" button / "Lỗi tag" filter + "Dịch các dòng đang lọc")
+            bool redo = entries[i].vi.empty() || !translation_ok(entries[i].en, entries[i].vi);
+            if (wanted.count((int)i) && srcOn && redo) todo.push_back(i);
+            else if (!redo) cache.emplace(entries[i].en, entries[i].vi);
         }
     }
     total = (int)todo.size();
     done = 0;
     int failed = 0;
+    if (engine.kind == EngineConfig::Local && !engine.context)
+        failed = translate_parallel(*this, todo, cache, stop, done, log, engine);
+    else
     for (size_t i : todo) {
         if (stop) break;
         std::string en;
@@ -1357,6 +1432,16 @@ void Project::translate_rows(const std::vector<int>& indices, std::atomic<bool>&
         }
         done++;
     }
+    // rows still without their {i}..{/i} (re-translation failed too, old text kept): empty pairs at the end
+    int filled = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i : todo) {
+            std::string v = append_lost_style(entries[i].en, entries[i].vi);
+            if (v != entries[i].vi) { entries[i].vi = v; filled++; }
+        }
+    }
+    if (filled) log("Them tag rong vao cuoi " + std::to_string(filled) + " dong khong cuu duoc in nghieng.");
     save();
     log(std::string(stop ? "Da dung. " : "Dich xong. ") + std::to_string(done) + "/" + std::to_string(total.load()) +
         " dong, loi " + std::to_string(failed) + ".");
@@ -1849,7 +1934,10 @@ static std::string trim_lower(const std::string& s) {
     return a == std::string::npos ? "" : ascii_lower(s.substr(a, b - a + 1));
 }
 
-bool qa_tag_error(const Entry& e) { return !e.vi.empty() && !translation_ok(e.en, e.vi); }
+bool qa_tag_error(const Entry& e) {
+    return !e.vi.empty() && !translation_ok(e.en, e.vi) && !style_lost_only(e.en, e.vi);
+}
+bool qa_style_lost(const Entry& e) { return !e.vi.empty() && style_lost_only(e.en, e.vi); }
 bool qa_copy(const Entry& e) { return !e.vi.empty() && trim_lower(e.vi) == trim_lower(e.en); }
 bool qa_length(const Entry& e) {
     if (e.vi.empty() || e.en.empty()) return false;
@@ -1878,6 +1966,7 @@ bool qa_match(const Entry& e, int filter, const std::string& search, bool incons
     if (filter == 4 && !qa_copy(e)) return false;
     if (filter == 5 && !qa_length(e)) return false;
     if (filter == 6 && !inconsistent) return false;
+    if (filter == 7 && !qa_style_lost(e)) return false;
     return search.empty() || e.en.find(search) != std::string::npos || e.vi.find(search) != std::string::npos ||
            e.key.find(search) != std::string::npos;
 }
@@ -1975,6 +2064,14 @@ std::vector<Project::VariantGroup> Project::variant_groups(size_t limit, int& to
     totalGroups = (int)gs.size();
     if (gs.size() > limit) gs.resize(limit);
     return gs;
+}
+
+std::vector<int> Project::tag_error_rows() const {
+    std::vector<int> rows;
+    std::lock_guard<std::mutex> lk(mu);
+    for (int i = 0; i < (int)entries.size(); i++)
+        if (!entries[i].vi.empty() && !translation_ok(entries[i].en, entries[i].vi)) rows.push_back(i);
+    return rows;
 }
 
 int Project::unify(const std::string& en, const std::string& vi) {

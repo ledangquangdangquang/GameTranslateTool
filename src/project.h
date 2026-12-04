@@ -18,8 +18,9 @@ struct Entry {
 using LogFn = std::function<void(const std::string&)>;
 
 // ---- QA filters, shared by GUI/web. Filter ids: 0 all, 1 untranslated, 2 translated, 3 tag error,
-// 4 copy of source, 5 abnormal length, 6 inconsistent.
-bool qa_tag_error(const Entry& e);
+// 4 copy of source, 5 abnormal length, 6 inconsistent, 7 italics/style lost (cosmetic).
+bool qa_tag_error(const Entry& e);   // a real break: lost {0}/[name], unbalanced or empty tag
+bool qa_style_lost(const Entry& e);  // only {i}..{/i}-style pairs dropped: shows fine, just plain
 bool qa_copy(const Entry& e);    // translation is just the English again
 bool qa_length(const Entry& e);  // suspicious length vs source (UI overflow / dropped text)
 // 1 where the same `en` got more than one distinct translation. Caller holds proj.mu.
@@ -90,7 +91,8 @@ public:
     struct VariantGroup { std::string en; int total; std::vector<std::pair<std::string, int>> variants; };
     // Same source translated more than one way, most frequent first (at most `limit`).
     std::vector<VariantGroup> variant_groups(size_t limit, int& totalGroups) const;
-    int unify(const std::string& en, const std::string& vi);  // apply vi to every translated row with this en
+    int unify(const std::string& en, const std::string& vi);
+    std::vector<int> tag_error_rows() const;  // tag error or style lost: worth re-translating (translate_rows)  // apply vi to every translated row with this en
 
     // Unreal only: forces the engine's active culture to "vi" via the user's saved Engine.ini, since the
     // in-game menu doesn't offer "Vietnamese" as a choice. Outside the game's own files, so - unlike

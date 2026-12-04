@@ -72,9 +72,11 @@ encrypted `.pck`.
 - **Glossary** `_unitytl_glossary.json`: `keep` (never translated), `terms` (fixed in-sentence term),
   `whole` (exact full-line translation).
 - **Case fix** when the engine returns all-caps. **Duplicate lines translated once** (cache keyed by `en`).
-- **Context translation** (local model, optional, on by default in the web build): feed up to 3 preceding
+- **Context translation** (local model, optional, off by default): feed up to 3 preceding
   translated lines into `messages` as prior chat turns so pronouns/tone stay consistent; the model outputs
-  only the current line's translation.
+  only the current line's translation. Sequential by nature.
+- **Parallel local translation** (context off): 4 requests at once, each distinct source line once;
+  llama-server is started with `-np 4 -c 8192` (2048 tokens per slot).
 
 ## 5. Writing to the game & restore
 
