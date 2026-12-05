@@ -564,8 +564,13 @@ bool renpy_generate(const fs::path& root, const std::string& name, const std::st
     }
 #else
     std::string pyS = pathstr(py), scriptS = pathstr(script), tmpS = pathstr(tmp), rootS = pathstr(root);
-    // Mirror the game's own launcher: <lib/plat/NAME> -EO <NAME>.py <basedir> translate <lang>
+    // Mirror the game's own launcher: <lib/plat/NAME> -EO <NAME>.py <basedir> translate <lang>. Ren'Py 8.5+
+    // binaries run <NAME>.py themselves (their .sh passes only "$@"); an extra script arg there becomes the
+    // basedir -> "NotADirectoryError: .../NAME.py" (Nightbound).
+    fs::path sh = root / u8path(name + ".sh");
+    bool selfStart = fs::exists(sh, ec) && read_text(sh).find(".py") == std::string::npos;
     std::vector<std::string> a = {pyS, "-EO", scriptS, tmpS, "translate", lang};
+    if (selfStart) a = {pyS, tmpS, "translate", lang};
     std::vector<char*> argv;
     for (auto& s : a) argv.push_back(const_cast<char*>(s.c_str()));
     argv.push_back(nullptr);

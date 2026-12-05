@@ -312,9 +312,10 @@ static std::vector<size_t> punct_ends(const std::string& s) {
 
 // Pause tags in the middle of a line, taken out so the model only sees the sentence. Each is put back
 // after the n-th punctuation run of the same kind in the translation ("How... {w}beautiful." ->
-// "Thật… {w}đẹp quá."), or dropped when the runs of that kind do not line up.
+// "Thật… {w}đẹp quá."); when the runs of that kind do not line up, at the same relative place.
 struct Pauses {
-    std::vector<std::pair<int, std::string>> at;  // punctuation run index (-1: none before it), tag
+    struct P { int run; size_t pos; std::string tag; };  // punctuation run index (-1: none), offset, tag
+    std::vector<P> at;
 };
 
 // runs of one kind, in order
@@ -336,7 +337,7 @@ static std::string take_pauses(const std::string& s, Pauses& p) {
         int run = -1;
         auto ends = punct_ends(out);
         if (!ends.empty() && back != std::string::npos && ends.back() == back + 1) run = (int)ends.size() - 1;
-        p.at.push_back({run, t});
+        p.at.push_back({run, out.size(), t});
         pos = b;
     }
     return out + s.substr(pos);
@@ -345,15 +346,43 @@ static std::string take_pauses(const std::string& s, Pauses& p) {
 static std::string put_pauses(const std::string& src, const std::string& tr, const Pauses& p) {
     auto se = punct_ends(src);
     std::vector<std::pair<size_t, std::string>> ins;
-    for (auto& [run, t] : p.at) {
-        if (run < 0 || run >= (int)se.size()) continue;  // no punctuation before it: dropped
-        char kind = punct_kind(src, se[run]);
-        auto sk = runs_of(src, kind), tk = runs_of(tr, kind);
-        if (sk.size() != tk.size()) continue;  // can't tell where it goes: dropped
-        size_t nth = std::find(sk.begin(), sk.end(), se[run]) - sk.begin();
-        size_t k = tk[nth];
-        while (k < tr.size() && tr[k] == ' ') k++;
-        ins.push_back({k, t});
+    std::vector<const Pauses::P*> left;
+    for (auto& q : p.at) {
+        if (q.run >= 0 && q.run < (int)se.size()) {
+            char kind = punct_kind(src, se[q.run]);
+            auto sk = runs_of(src, kind), tk = runs_of(tr, kind);
+            if (sk.size() == tk.size()) {
+                size_t nth = std::find(sk.begin(), sk.end(), se[q.run]) - sk.begin();
+                size_t k = tk[nth];
+                while (k < tr.size() && tr[k] == ' ') k++;
+                ins.push_back({k, q.tag});
+                continue;
+            }
+        }
+        left.push_back(&q);
+    }
+    // The rest (runs don't line up: "..." -> "…", two sentences merged): the same relative place in the
+    // translation, after the nearest free punctuation run, else before the nearest word. A pause a word
+    // off beats a lost one, which QA reports as a tag error (Nightbound: 139 lines).
+    auto used = [&](size_t k) {
+        for (auto& i : ins)
+            if (i.first == k) return true;
+        return false;
+    };
+    auto dist = [](size_t a, size_t b) { return a > b ? a - b : b - a; };
+    for (auto* q : left) {
+        size_t want = src.empty() ? 0 : (size_t)((double)q->pos / src.size() * tr.size());
+        size_t best = std::string::npos, bd = tr.size() / 4 + 1;
+        for (size_t k : punct_ends(tr)) {
+            while (k < tr.size() && tr[k] == ' ') k++;
+            if (k < tr.size() && !used(k) && dist(k, want) < bd) best = k, bd = dist(k, want);
+        }
+        if (best == std::string::npos) {
+            bd = std::string::npos;
+            for (size_t k = 1; k < tr.size(); k++)
+                if (tr[k - 1] == ' ' && tr[k] != ' ' && !used(k) && dist(k, want) < bd) best = k, bd = dist(k, want);
+        }
+        if (best != std::string::npos) ins.push_back({best, q->tag});
     }
     std::stable_sort(ins.begin(), ins.end(), [](auto& a, auto& b) { return a.first < b.first; });
     std::string out = tr;
