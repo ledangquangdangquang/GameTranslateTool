@@ -33,11 +33,17 @@ under `StreamingAssets`, `data.unity3d`, and loose files. Text kinds:
 
 ### GameMaker
 Detected when `data.win` exists. Reads `translations.ini` (`[english]` section), `localization.json`
-(`eng`/`english`), `.csv` with an `English` column.
+(`eng`/`english`), `.csv` with an `English` column. With none of those, the text compiled into the code
+(`STRG` chunk of `data.win`): the English block of a game with one function per language (`set_de`, `set_en`…,
+Tales of the Moon), else every ASCII string with a space. Translations are appended after the last chunk and
+only the STRG table entry is repointed (asset names point at the original bytes, which stay).
 
 ### Godot 4
-Detected when `<name>.pck` sits next to `<name>.exe`. Reads English `.json` inside the `.pck`. Encrypted
-(AES) `.pck` is not yet readable.
+Detected when `<name>.pck` sits next to `<name>.exe`, or the pack is embedded in `<name>.exe` (trailer
+u64 size + "GDPC"). Reads English `.json` inside the `.pck`. Without JSON: text tables in compiled GDScript
+(`.gdc` token buffer, `const TEXT = {"English": "translation"}` per language): Vietnamese replaces one
+language's values (first of it/pl/es/fr/cs/hu/pt/nl found), and that language's name in other scripts
+becomes "Tiếng Việt". Encrypted (AES) `.pck` is not yet readable.
 
 ### Ren'Py
 Detected when `renpy/` + `game/` sit next to `<name>.py`. Uses **the game's own Ren'Py engine** to generate
@@ -48,12 +54,18 @@ with only `.rpyc`, and also scans on-screen strings (buttons/tooltips) Ren'Py mi
 Detected when `Content/Paks/*.pak` exists. Translates `.locres` via `UnrealLocres` + `repak`, packaged into
 a supplementary pak. A separate button **forces Culture=vi** in the user's `Engine.ini` (the in-game menu
 doesn't list Vietnamese).
+IoStore games (`.utoc/.ucas`) with the "LocalizeSystem" plugin keep text in `DA_LocalizeTextData_*` assets
+instead (Drunken Goddess Reflux, UE 5.8): `retoc` (`tools/retoc.exe`) extracts them from the original
+containers (hard-linked to `_unitytl_unreal/zen_src`, never our own `zzz_*` mods), the **English column is
+overwritten** in place, and the edited assets are repacked into `zzz_vitext_P.utoc/.ucas/.pak`. No culture
+switch: the player keeps English selected. `ltdtest` checks the byte-exact round-trip.
 
 ## 3. Font patching
 
 Runs only when there are non-ASCII translated lines pending a write.
 - **GameMaker**: fonts are pre-rendered bitmaps → redraw Vietnamese letters with a system font, overwrite
-  the CJK font's slots in `data.win` (no byte shifting).
+  the CJK font's slots in `data.win` (no byte shifting). Fonts share a whole CJK page; when no CJK font record
+  is big enough, the glyph table goes into a new record appended after the last chunk.
 - **Godot / Ren'Py**: real `.ttf`/`.otf` fonts → add the missing glyphs (compose base letter + mark; hook/
   horn marks taken from an available font). Existing glyph indices are kept.
 - **Unity (TextMeshPro, static SDF atlas)**: render each glyph, compute the SDF (Euclidean distance

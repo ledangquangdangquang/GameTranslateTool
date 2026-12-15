@@ -5,3 +5,4 @@ dist/unitytl_settings.json
 dist/unitytl-cli
 dist/unitytl-web
 llm/
+dist/tools/oo2core_*.dll

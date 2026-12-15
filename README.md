@@ -35,7 +35,16 @@ Nhận diện khi thư mục có `data.win`. Đọc được `translations.ini` 
 
 ### Godot 4
 
-Nhận diện khi thư mục có `<tên>.pck` cạnh `<tên>.exe`. Đọc file `.json` tiếng Anh bên trong `.pck`.
+Nhận diện khi thư mục có `<tên>.pck` cạnh `<tên>.exe`, hoặc `.pck` **nằm luôn trong `.exe`** (tuỳ chọn
+"Embed PCK" lúc build, vd. RIPE.ME). Đọc file `.json` tiếng Anh bên trong `.pck`.
+
+Game không có `.json` mà để chữ trong script đã biên dịch (`.gdc`), mỗi ngôn ngữ một bảng
+`const TEXT = {"English": "bản dịch", ...}` (RIPE.ME: `scripts/data/it_text.gdc`): app lấy bảng của một
+ngôn ngữ có sẵn (ưu tiên Italiano, Polski, Español, ...: những ngôn ngữ game không xử lý riêng), dịch câu
+tiếng Anh, ghi đè bản dịch của ngôn ngữ đó, và đổi tên nó trong danh sách ngôn ngữ thành "Tiếng Việt".
+Trong game chọn "Tiếng Việt" (chỗ của ngôn ngữ bị thay). Script ghi lại ở dạng không nén (Godot đọc được).
+`%s`, `%d`, `%.1f`, `%%` được giữ nguyên khi dịch.
+
 `.pck` bị **mã hoá** (tuỳ chọn "Encrypt pack" lúc build) thì app không đọc được — cần khoá AES, hiện
 chưa có cách lấy khoá tự động.
 
@@ -167,7 +176,7 @@ Bản Linux không phụ thuộc thư viện DirectX/WinHTTP/WIC/GDI của Windo
 | Dò GPU | DXGI | `nvidia-smi` |
 | Giải mã PNG (GameMaker) | WIC | `stb_image` |
 | Vẽ glyph / đọc outline font | GDI | `stb_truetype` + font hệ thống (`src/fontsys.cpp`) |
-| Chạy công cụ Unreal (`repak`, `UnrealLocres`) | trực tiếp | bản `.exe` chạy qua `wine`, hoặc đặt bản Linux cùng tên trong `tools/` |
+| Chạy công cụ Unreal (`repak`, `UnrealLocres`, `retoc`) | trực tiếp | bản `.exe` chạy qua `wine`, hoặc đặt bản Linux cùng tên trong `tools/` |
 
 Font "mượn" dấu mũ/râu tiếng Việt: trên Windows lấy từ Cambria/Times New Roman; trên Linux tự dò font
 cài sẵn có đủ chữ Việt (ưu tiên DejaVu/Liberation/Noto/Gentium).
@@ -185,7 +194,7 @@ Mã nguồn trong `src/`:
 | `ttf` | Thêm chữ tiếng Việt vào file `.ttf`/`.otf` thật (Godot, Ren'Py); danh sách `kVietnamese` dùng chung |
 | `unity_font` | Vá atlas SDF tĩnh của TextMeshPro (tự vẽ glyph qua GDI + tự tính SDF) |
 | `gamemaker` | GameMaker: file chữ theo ngôn ngữ, vá font bitmap trong `data.win` (GDI vẽ chữ, WIC ghi PNG) |
-| `godot` | Đọc/ghi file `.pck`, vá font `.fontdata` |
+| `godot` | Đọc/ghi file `.pck` (cả `.pck` nằm trong `.exe`), vá font `.fontdata`, đọc/ghi bảng chữ trong script `.gdc` |
 | `renpy` | Sinh file mẫu bằng chính Ren'Py của game, đọc/ghi `tl/<ngôn ngữ>/*.rpy`, đọc `.rpa` |
 | `downloader` | Tải model dịch local + `llama-server` |
 | `translate` | Google Translate + model local, bảo vệ tag, bảng thuật ngữ |
@@ -196,7 +205,8 @@ Mã nguồn trong `src/`:
 
 Chạy `tests/selftest.cpp` trên file game thật để kiểm tra mọi file đọc rồi ghi lại đều ra đúng byte gốc.
 Các test khác trong `tests/` (xem comment đầu mỗi file để biết dòng lệnh build): `debug_diff` (dò chỗ
-lệch khi round-trip), `gmtest`/`godottest`/`renpytest`/`ttftest` (vá font/đọc-ghi cho từng engine),
+lệch khi round-trip), `gmtest`/`godottest`/`renpytest`/`ttftest` (vá font/đọc-ghi cho từng engine), `gdctest` (bảng chữ
+trong `.gdc` + `.pck` nằm trong `.exe`),
 `dltest` (tải model), `tltest` (dịch thử một file JSON bằng model local).
 
 ## Giới hạn hiện tại

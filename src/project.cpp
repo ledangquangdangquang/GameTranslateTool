@@ -369,6 +369,7 @@ void Project::scan(const LogFn& log) {
         scan_unity_loc(found, newEntries, log);
         scan_unity_tr(found, newEntries, log);
         scan_unity_csv(found, newEntries, log);
+        scan_unity_jsonloc(found, newEntries, log);
     }
     auto files = (gm || godot || renpy || unreal) ? std::vector<fs::path>{} : candidate_files();
     for (size_t i = 0; i < files.size(); i++) {
@@ -542,6 +543,40 @@ void Project::scan_gm(std::vector<TextSource>& found, std::vector<Entry>& out, c
         }
         log("    + " + s.label() + " - " + std::to_string(text.size()) + " dong");
     }
+    if (!found.empty()) return;
+    // no text file: the text is compiled into the code (STRG chunk of data.win)
+    fs::path win = root / "data.win";
+    try {
+        log("  doc chu trong code cua data.win ...");
+        Bytes d = read_file(fs::exists(bak_of(win), ec) ? bak_of(win) : win);
+        auto text = gm_strg_english(gm_strg_read(d));
+        if (text.empty()) return;
+        TextSource s;
+        s.file = "data.win";
+        s.kind = "gmstrg";
+        s.asset = "English";
+        s.options = s.chosen = {"English"};
+        s.count = (int)text.size();
+        auto p = prev.find(source_key(s));
+        if (p != prev.end()) s.enabled = p->second.enabled;
+        int idx = (int)found.size();
+        found.push_back(s);
+        if (!s.enabled) {
+            log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
+            return;
+        }
+        for (auto& [id, t] : text) {
+            Entry e;
+            e.key = std::to_string(id);
+            e.id = source_key(s) + "|" + e.key;
+            e.src = idx;
+            e.en = t;
+            out.push_back(std::move(e));
+        }
+        log("    + " + s.label() + " - " + std::to_string(text.size()) + " dong");
+    } catch (const std::exception& ex) {
+        log("    ! data.win: " + std::string(ex.what()));
+    }
 }
 
 // Godot: English .json files inside <name>.pck - a .json with an English folder or file name on its
@@ -553,6 +588,34 @@ static bool godot_english_json(const std::string& path) {
     for (auto& part : p.parent_path())
         if (is_english(pathstr(part))) return true;
     return false;
+}
+
+// No JSON: text tables in compiled scripts, one per language (RIPE.ME: scripts/data/it_text.gdc =
+// `const TEXT = {"English": "Italiano", ...}`, looked up by the English text). Vietnamese takes the place
+// of one language, and its name in the game's language list (a string constant of another script) becomes
+// "Tiếng Việt". Picked in this order: languages the game has no special case for (RIPE.ME upper-cases
+// Turkish i -> İ and German ß -> SS, and uses a CJK font for ja/ko/zh).
+static const std::pair<const char*, const char*> kGdcLangs[] = {
+    {"it", "Italiano"}, {"pl", "Polski"}, {"es", "Español"}, {"fr", "Français"},
+    {"cs", "Čeština"},  {"hu", "Magyar"}, {"pt", "Português"}, {"nl", "Nederlands"}};
+static const char* kGdcVietnamese = "Tiếng Việt";
+
+// "scripts/data/it_text.gdc" -> "it" when it is the language of one of kGdcLangs
+static std::string gdc_table_lang(const std::string& path) {
+    fs::path p = u8path(path);
+    if (p.extension() != ".gdc") return "";
+    std::string stem = lower(pathstr(p.stem()));
+    for (auto& [code, name] : kGdcLangs) {
+        std::string c = code;
+        if (stem == c || stem.rfind(c + "_", 0) == 0 || stem.rfind(c + "-", 0) == 0) return c;
+    }
+    return "";
+}
+
+static const char* gdc_lang_name(const std::string& code) {
+    for (auto& [c, name] : kGdcLangs)
+        if (code == c) return name;
+    return "";
 }
 
 void Project::scan_godot(std::vector<TextSource>& found, std::vector<Entry>& out, const LogFn& log) {
@@ -568,7 +631,9 @@ void Project::scan_godot(std::vector<TextSource>& found, std::vector<Entry>& out
     if (hasBak) cur = Pck::load(live);
     std::string file = rel(live);
     log(file + ": Godot " + std::to_string(orig.major) + "." + std::to_string(orig.minor) + "." +
-        std::to_string(orig.patch) + ", " + std::to_string(orig.files.size()) + " file");
+        std::to_string(orig.patch) + ", " + std::to_string(orig.files.size()) + " file" +
+        (orig.embedded ? " (.pck nam trong .exe)" : ""));
+    size_t firstSource = found.size();
     for (auto& pf : orig.files) {
         if ((pf.flags & 3) || !godot_english_json(pf.path)) continue;  // encrypted / removed
         Bytes b = orig.read(origPath, pf);
@@ -606,6 +671,60 @@ void Project::scan_godot(std::vector<TextSource>& found, std::vector<Entry>& out
         }
         log("    + " + s.label() + " - " + std::to_string(text.size()) + " dong");
     }
+    if (found.size() == firstSource) scan_godot_gdc(orig, origPath, cur, live, hasBak, prev, found, out, log);
+}
+
+void Project::scan_godot_gdc(const Pck& orig, const fs::path& origPath, const Pck& cur, const fs::path& live,
+                             bool hasBak, const std::map<std::string, TextSource>& prev,
+                             std::vector<TextSource>& found, std::vector<Entry>& out, const LogFn& log) {
+    const PckFile* table = nullptr;
+    GdcPairs pairs;
+    for (auto& [code, name] : kGdcLangs) {
+        for (auto& pf : orig.files) {
+            if ((pf.flags & 3) || gdc_table_lang(pf.path) != code) continue;
+            if (gdc_string_pairs(orig.read(origPath, pf), pairs) && pairs.size() >= 20) {
+                table = &pf;
+                break;
+            }
+        }
+        if (table) break;
+    }
+    if (!table) return;
+    std::string code = gdc_table_lang(table->path);
+    TextSource s;
+    s.file = rel(live);
+    s.node = table->path;
+    s.kind = "godotgdc";
+    s.asset = table->path + " (thay " + gdc_lang_name(code) + ")";
+    s.count = (int)pairs.size();
+    auto p = prev.find(source_key(s));
+    if (p != prev.end()) s.enabled = p->second.enabled;
+    int idx = (int)found.size();
+    found.push_back(s);
+    if (!s.enabled) {
+        log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
+        return;
+    }
+    std::unordered_map<std::string, std::string> liveText;
+    if (const PckFile* lf = hasBak ? cur.find(table->path) : nullptr) {
+        GdcPairs lp;
+        if (gdc_string_pairs(cur.read(live, *lf), lp))
+            for (auto& kv : lp) liveText[kv.first] = kv.second;
+    }
+    std::set<std::string> seen;
+    for (auto& [key, foreign] : pairs) {
+        if (!seen.insert(key).second) continue;
+        Entry e;
+        e.id = source_key(s) + "|" + key;
+        e.src = idx;
+        e.key = key;
+        e.en = key;  // the table is looked up by the English text itself
+        auto lv = liveText.find(key);
+        if (lv != liveText.end() && lv->second != foreign) e.vi = lv->second;  // already translated in game
+        out.push_back(std::move(e));
+    }
+    log("    + " + s.label() + " - " + std::to_string(seen.size()) + " dong. Trong game chon ngon ngu '" +
+        gdc_lang_name(code) + "' (sau khi ghi se doi ten thanh '" + kGdcVietnamese + "').");
 }
 
 // Ren'Py: the English template (one tl .rpy per script file, every say line and string still in English)
@@ -1010,6 +1129,111 @@ void Project::inject_unity_csv(const LogFn& log) {
     if (!liveOut.empty()) log("Da ghi " + std::to_string(totalTr) + "/" + std::to_string(totalLines) + " dong vao " + rel(liveOut));
 }
 
+// StreamingAssets/Localization/<Category>/EN_US.json (Orion Blue): one JSON per category per language,
+// either an array of records ({"itemID":1,"itemName":"..."}) or a flat {key: text} object. The language
+// list is hard-coded in the game, so there is no slot to add Vietnamese: the English file itself is
+// overwritten, rebuilt from its .bak each time like the .assets files. Key = "<index>.<field>" or the
+// object key; only string values are text (IDs are numbers).
+static void json_loc_strings(Json& j, const std::function<void(const std::string&, Json&)>& fn) {
+    if (j.is_object()) {
+        for (auto& kv : j.members())
+            if (kv.second.is_string()) fn(kv.first, kv.second);
+    } else if (j.is_array()) {
+        auto& items = j.items();
+        for (size_t i = 0; i < items.size(); i++)
+            if (items[i].is_object())
+                for (auto& kv : items[i].members())
+                    if (kv.second.is_string()) fn(std::to_string(i) + "." + kv.first, kv.second);
+    }
+}
+
+void Project::scan_unity_jsonloc(std::vector<TextSource>& found, std::vector<Entry>& out, const LogFn& log) {
+    std::error_code ec;
+    fs::path locDir = dataDir / "StreamingAssets" / "Localization";
+    if (!fs::is_directory(locDir, ec)) return;
+    std::vector<fs::path> files;
+    for (auto& d : fs::directory_iterator(locDir, ec)) {
+        if (ec || !d.is_directory(ec)) continue;
+        for (auto& e : fs::directory_iterator(d.path(), ec))
+            if (!ec && e.is_regular_file(ec) && lower(pathstr(e.path().extension())) == ".json" &&
+                is_english(pathstr(e.path().stem())))
+                files.push_back(e.path());
+    }
+    std::sort(files.begin(), files.end());
+    std::map<std::string, TextSource> prev;
+    for (auto& s : sources) prev[source_key(s)] = s;
+    for (auto& f : files) {
+        bool hasBak = fs::exists(bak_of(f), ec);
+        Json orig, cur;
+        try {
+            orig = Json::parse(strip_bom_json(read_text(hasBak ? bak_of(f) : f)));
+            if (hasBak) cur = Json::parse(strip_bom_json(read_text(f)));
+        } catch (const std::exception& ex) {
+            log("    ! " + rel(f) + ": " + ex.what());
+            continue;
+        }
+        std::unordered_map<std::string, std::string> liveText;
+        json_loc_strings(cur, [&](const std::string& k, Json& v) { liveText[k] = v.str(); });
+        TextSource s;
+        s.file = rel(f);
+        s.kind = "unityjsonloc";
+        s.asset = pathstr(f.parent_path().filename());
+        auto p = prev.find(source_key(s));
+        if (p != prev.end()) s.enabled = p->second.enabled;
+        std::vector<Entry> es;
+        json_loc_strings(orig, [&](const std::string& k, Json& v) {
+            if (v.str().empty()) return;
+            Entry e;
+            e.id = source_key(s) + "|" + k;
+            e.src = (int)found.size();
+            e.key = k;
+            e.en = v.str();
+            auto lv = liveText.find(k);
+            if (lv != liveText.end() && lv->second != e.en) e.vi = lv->second;  // already translated in game
+            es.push_back(std::move(e));
+        });
+        if (es.empty()) continue;
+        s.count = (int)es.size();
+        found.push_back(s);
+        if (!s.enabled) {
+            log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
+            continue;
+        }
+        for (auto& e : es) out.push_back(std::move(e));
+        log("    + " + s.label() + " - " + std::to_string(s.count) + " dong");
+    }
+}
+
+void Project::inject_unity_jsonloc(const LogFn& log) {
+    std::map<int, std::map<std::string, std::string>> tr;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries)
+            if (e.src >= 0 && !e.vi.empty() && (size_t)e.src < sources.size() && sources[e.src].kind == "unityjsonloc")
+                tr[e.src][e.key] = e.vi;
+    }
+    for (size_t i = 0; i < sources.size(); i++) {
+        const TextSource& s = sources[i];
+        if (s.kind != "unityjsonloc" || !s.enabled) continue;
+        fs::path live = dataDir / u8path(s.file);
+        try {
+            std::error_code ec;
+            if (!fs::exists(bak_of(live), ec)) fs::copy_file(live, bak_of(live));
+            Json j = Json::parse(strip_bom_json(read_text(bak_of(live))));
+            auto& t = tr[(int)i];
+            int n = 0;
+            json_loc_strings(j, [&](const std::string& k, Json& v) {
+                auto it = t.find(k);
+                if (it != t.end()) { v = Json(it->second); n++; }
+            });
+            write_file(live, j.dump(2));
+            log("  " + s.label() + ": ghi " + std::to_string(n) + " dong");
+        } catch (const std::exception& ex) {
+            log("  ! LOI khi ghi " + s.file + ": " + ex.what());
+        }
+    }
+}
+
 // ------------------------------------------------------------------ Unreal Engine (unreal.cpp)
 // Finds every localization target's source-culture .locres inside the game's own (never touched) pak -
 // repak + UnrealLocres do the actual pak/locres reading. One TextSource per target. No "live" file to
@@ -1019,6 +1243,69 @@ void Project::inject_unity_csv(const LogFn& log) {
 // original pak never gets a "vi" culture, only our own small supplementary pak does).
 void Project::scan_unreal(std::vector<TextSource>& found, std::vector<Entry>& out, const LogFn& log) {
     UnrealTools tools = find_unreal_tools();
+    std::map<std::string, TextSource> prev;
+    for (auto& s : sources) prev[source_key(s)] = s;
+    auto add_source = [&](TextSource s, const std::vector<std::pair<std::string, std::string>>& rows) {
+        auto p = prev.find(source_key(s));
+        if (p != prev.end()) s.enabled = p->second.enabled;
+        int idx = (int)found.size();
+        found.push_back(s);
+        if (!s.enabled) {
+            log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
+            return;
+        }
+        for (auto& [key, en] : rows) {
+            Entry e;
+            e.id = source_key(s) + "|" + key;
+            e.src = idx;
+            e.key = key;
+            e.en = en;
+            out.push_back(std::move(e));
+        }
+        log("    + " + s.label() + " - " + std::to_string(rows.size()) + " dong");
+    };
+    scan_unreal_locres(tools, add_source, log);
+
+    // IoStore text assets (see kUnrealTextMod in unreal.h).
+    if (tools.retoc.empty()) {
+        log("(Khong thay retoc.exe trong tools/ - bo qua chu trong .utoc/.ucas)");
+        return;
+    }
+    fs::path zenSrc = unreal_scratch() / "zen_src", legacy = unreal_scratch() / "zen_legacy";
+    if (!unreal_link_original_containers(unrealPak.parent_path(), zenSrc, log)) return;  // no IoStore
+    log("retoc to-legacy *LocalizeTextData* ...");
+    // shortcut: only the LocalizeSystem plugin's asset naming is searched; extracting all assets takes
+    // minutes and >1 GB. Add other name filters when another IoStore game needs them.
+    if (!unreal_zen_to_legacy(tools, zenSrc, "LocalizeTextData", legacy, log)) return;
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (auto it = fs::recursive_directory_iterator(legacy, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file() && it->path().extension() == ".uexp") files.push_back(it->path());
+    std::sort(files.begin(), files.end());
+    for (auto& f : files) {
+        LocalizeTextData d;
+        if (!ltd_parse(read_file(f), d)) continue;
+        int en = -1;
+        for (size_t i = 0; i < d.langs.size() && en < 0; i++)
+            if (is_english(d.langs[i])) en = (int)i;
+        if (en < 0) continue;
+        TextSource s;
+        s.file = pathstr(fs::relative(f, legacy, ec).generic_string());
+        s.kind = "unrealltd";
+        s.asset = pathstr(f.stem());
+        s.options = d.langs;
+        s.chosen = {d.langs[en]};
+        std::vector<std::pair<std::string, std::string>> rows;
+        for (auto& [key, texts] : d.rows)
+            if ((size_t)en < texts.size() && !texts[en].empty()) rows.push_back({key, texts[en]});
+        s.count = (int)rows.size();
+        add_source(s, rows);
+    }
+}
+
+void Project::scan_unreal_locres(const UnrealTools& tools,
+                                 const std::function<void(TextSource, const std::vector<std::pair<std::string, std::string>>&)>& add_source,
+                                 const LogFn& log) {
     if (!tools.ok()) {
         log("Khong thay repak.exe / UnrealLocres.exe trong thu muc tools/ canh unitytl.");
         return;
@@ -1031,8 +1318,6 @@ void Project::scan_unreal(std::vector<TextSource>& found, std::vector<Entry>& ou
         log("Khong thay .locres nao trong pak.");
         return;
     }
-    std::map<std::string, TextSource> prev;
-    for (auto& s : sources) prev[source_key(s)] = s;
     fs::path extractDir = unreal_scratch() / "extract";
     for (auto& t : targets) {
         log("  " + t.name + " (" + t.sourceCulture + ") ...");
@@ -1044,34 +1329,113 @@ void Project::scan_unreal(std::vector<TextSource>& found, std::vector<Entry>& ou
         s.asset = t.name;
         s.chosen = {t.sourceCulture};
         s.count = (int)rows.size();
-        auto p = prev.find(source_key(s));
-        if (p != prev.end()) s.enabled = p->second.enabled;
-        int idx = (int)found.size();
-        found.push_back(s);
-        if (!s.enabled) {
-            log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
-            continue;
-        }
-        for (auto& r : rows) {
-            Entry e;
-            e.id = source_key(s) + "|" + r.key;
-            e.src = idx;
-            e.key = r.key;
-            e.en = r.source;
-            out.push_back(std::move(e));
-        }
-        log("    + " + s.label() + " - " + std::to_string(rows.size()) + " dong");
+        std::vector<std::pair<std::string, std::string>> kv;
+        for (auto& r : rows) kv.push_back({r.key, r.source});
+        add_source(s, kv);
     }
 }
 
 void Project::inject_unreal(const LogFn& log) {
-    bool any = false;
-    for (auto& s : sources)
-        if (s.kind == "unreallocres" && s.enabled) any = true;
-    if (!any) {
-        log("Khong co nguon Unreal nao de ghi (chua quet, hoac tat ca da bi tat).");
+    bool locres = false, ltd = false;
+    for (auto& s : sources) {
+        locres |= s.kind == "unreallocres" && s.enabled;
+        ltd |= s.kind == "unrealltd" && s.enabled;
+    }
+    if (!locres && !ltd) log("Khong co nguon Unreal nao de ghi (chua quet, hoac tat ca da bi tat).");
+    if (locres) inject_unreal_locres(log);
+    if (ltd) inject_unreal_ltd(log);
+}
+
+// Rebuilds every enabled LocalizeTextData asset from freshly extracted originals (never from our own mod)
+// with the translated text in its English column, then packs them all into kUnrealTextMod.
+void Project::inject_unreal_ltd(const LogFn& log) {
+    UnrealTools tools = find_unreal_tools();
+    if (tools.retoc.empty()) {
+        log("  ! Khong thay retoc.exe trong tools/ - khong ghi duoc chu trong .utoc.");
         return;
     }
+    std::string version = unreal_engine_version(unrealPak.parent_path().parent_path().parent_path());
+    if (version.empty()) {
+        log("  ! Khong doc duoc phien ban Unreal tu file *-Shipping.exe.");
+        return;
+    }
+    fs::path zenSrc = unreal_scratch() / "zen_src", legacy = unreal_scratch() / "zen_legacy";
+    fs::path input = unreal_scratch() / "zen_build";
+    std::error_code ec;
+    fs::remove_all(input, ec);
+    if (!unreal_link_original_containers(unrealPak.parent_path(), zenSrc, log) ||
+        !unreal_zen_to_legacy(tools, zenSrc, "LocalizeTextData", legacy, log))
+        return;
+
+    int files = 0;
+    for (size_t i = 0; i < sources.size(); i++) {
+        const TextSource& s = sources[i];
+        if (s.kind != "unrealltd" || !s.enabled || s.chosen.empty()) continue;
+        std::map<std::string, std::string> tr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& e : entries)
+                if (e.src == (int)i && !e.vi.empty()) tr[e.key] = e.vi;
+        }
+        fs::path uexp = legacy / u8path(s.file), uasset = uexp;
+        uasset.replace_extension(".uasset");
+        try {
+            Bytes b = read_file(uexp);
+            LocalizeTextData d;
+            if (!ltd_parse(b, d)) {
+                log("  ! " + s.file + ": khong dung dinh dang LocalizeTextData - bo qua");
+                continue;
+            }
+            auto col = std::find(d.langs.begin(), d.langs.end(), s.chosen[0]);
+            if (col == d.langs.end()) {
+                log("  ! " + s.file + ": khong con cot " + s.chosen[0]);
+                continue;
+            }
+            size_t c = (size_t)(col - d.langs.begin());
+            int n = 0;
+            for (auto& [key, texts] : d.rows) {
+                auto it = tr.find(key);
+                if (it == tr.end() || c >= texts.size()) continue;
+                texts[c] = it->second;
+                n++;
+            }
+            if (n == 0) continue;
+            Bytes nb = ltd_build(d);
+            Bytes a = read_file(uasset);
+            if (!ltd_fix_header(a, b.size(), nb.size())) {
+                log("  ! " + s.file + ": khong sua duoc header .uasset - bo qua");
+                continue;
+            }
+            fs::path out = input / u8path(s.file);
+            fs::create_directories(out.parent_path(), ec);
+            write_file(out, nb);
+            fs::path outA = out;
+            write_file(outA.replace_extension(".uasset"), a);
+            files++;
+            log("  " + s.label() + ": ghi " + std::to_string(n) + "/" + std::to_string(d.rows.size()) + " dong");
+        } catch (const std::exception& ex) {
+            log("  ! LOI khi ghi " + s.file + ": " + ex.what());
+        }
+    }
+
+    fs::path paks = unrealPak.parent_path();
+    for (const char* ext : {".utoc", ".ucas", ".pak"}) {
+        fs::path p = paks / (std::string(kUnrealTextMod) + ext);
+        if (fs::exists(p, ec) && !fs::remove(p, ec)) {
+            log("  ! khong xoa duoc " + pathstr(p) + " (game dang mo?) - dong game roi 'GHI VAO GAME' lai.");
+            return;
+        }
+    }
+    if (files == 0) {
+        log("  Chua co dong LocalizeTextData nao da dich - khong tao " + std::string(kUnrealTextMod) + ".");
+        return;
+    }
+    if (unreal_legacy_to_zen(tools, input, paks / (std::string(kUnrealTextMod) + ".utoc"), version, log))
+        log("Da ghi " + std::string(kUnrealTextMod) + ".utoc/.ucas/.pak (" + version + ", " + std::to_string(files) +
+            " file). Mo game, chon ngon ngu English.");
+}
+
+void Project::inject_unreal_locres(const LogFn& log) {
     UnrealTools tools = find_unreal_tools();
     if (!tools.ok()) {
         log("Khong thay repak.exe / UnrealLocres.exe trong thu muc tools/ canh unitytl.");
@@ -1456,13 +1820,14 @@ void Project::inject(const LogFn& log) {
     inject_unity_loc(log);
     inject_unity_tr(log);
     inject_unity_csv(log);
+    inject_unity_jsonloc(log);
     std::map<std::string, std::vector<int>> byFile;
     std::map<std::string, std::map<std::string, std::string>> trBySource;
     {
         std::lock_guard<std::mutex> lk(mu);
         for (size_t i = 0; i < sources.size(); i++)
             if (sources[i].enabled && sources[i].kind != "unityloc" && sources[i].kind != "unitytr" &&
-                sources[i].kind != "unitycsv")
+                sources[i].kind != "unitycsv" && sources[i].kind != "unityjsonloc")
                 byFile[sources[i].file].push_back((int)i);
         for (auto& e : entries)
             if (e.src >= 0 && !e.vi.empty()) trBySource[source_key(sources[e.src])][e.key] = e.vi;
@@ -1572,9 +1937,11 @@ void Project::inject_unity_fonts(const LogFn& log) {
 void Project::inject_gm(const LogFn& log) {
     std::u32string used;
     std::error_code ec;
+    bool hasStrg = false;
+    std::map<uint32_t, std::string> strg;
     for (size_t i = 0; i < sources.size(); i++) {
         const TextSource& s = sources[i];
-        if (!s.enabled || (s.kind != "gmini" && s.kind != "gmjson" && s.kind != "gmcsv")) continue;
+        if (!s.enabled || (s.kind != "gmini" && s.kind != "gmjson" && s.kind != "gmcsv" && s.kind != "gmstrg")) continue;
         std::map<std::string, std::string> tr;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -1583,6 +1950,11 @@ void Project::inject_gm(const LogFn& log) {
                     tr[e.key] = gmFold3 ? gm_fold_3byte(e.vi) : e.vi;
                     used += utf8_to_u32(tr[e.key]);
                 }
+        }
+        if (s.kind == "gmstrg") {  // written below with the fonts, in the same data.win
+            hasStrg = true;
+            for (auto& kv : tr) strg[(uint32_t)std::stoul(kv.first)] = kv.second;
+            continue;
         }
         fs::path live = root / u8path(s.file);
         try {
@@ -1615,20 +1987,26 @@ void Project::inject_gm(const LogFn& log) {
     // fonts: only when the text uses letters beyond ASCII
     bool wide = std::any_of(used.begin(), used.end(), [](char32_t c) { return c > 0x7E; });
     fs::path win = root / "data.win";
-    if (wide) {
+    if (wide || hasStrg) {
         try {
             if (!fs::exists(bak_of(win), ec)) {
                 log("  sao luu data.win -> data.win.bak ...");
                 fs::copy_file(win, bak_of(win));
             }
             Bytes d = read_file(bak_of(win));
-            log("  ve font co dau tieng Viet (" + gmFont + ") vao data.win ...");
-            if (gm_patch_fonts(d, used, gmFont, gmPixelFont, log, gmFold3)) {
-                write_file(win, d);
-                log("  data.win: da thay font.");
-            } else {
-                log("  data.win: font cua game da du chu, khong can thay.");
+            bool changed = hasStrg;
+            if (hasStrg)
+                log("  data.win (chu trong code): ghi " + std::to_string(gm_strg_apply(d, strg)) + " dong");
+            if (wide) {
+                log("  ve font co dau tieng Viet (" + gmFont + ") vao data.win ...");
+                if (gm_patch_fonts(d, used, gmFont, gmPixelFont, log, gmFold3)) {
+                    changed = true;
+                    log("  data.win: da thay font.");
+                } else {
+                    log("  data.win: font cua game da du chu, khong can thay.");
+                }
             }
+            if (changed) write_file(win, d);
         } catch (const std::exception& ex) {
             log("  ! LOI khi va font data.win: " + std::string(ex.what()) + " (data.win khong bi thay doi)");
         }
@@ -1659,13 +2037,36 @@ static void inject_godot_fonts(const Pck& pck, const fs::path& file, std::map<st
     }
 }
 
+// The replaced language's name in the game's language list -> "Tiếng Việt" (every other compiled script
+// holding exactly that string; RIPE.ME: scripts/loc.gdc NAMES).
+static void rename_gdc_language(const Pck& pck, const fs::path& file, const std::string& table,
+                                std::map<std::string, Bytes>& replace, const LogFn& log) {
+    std::string name = gdc_lang_name(gdc_table_lang(table));
+    if (name.empty()) return;
+    int hits = 0;
+    for (auto& pf : pck.files) {
+        if ((pf.flags & 3) || pf.path == table || u8path(pf.path).extension() != ".gdc") continue;
+        try {
+            int n = 0;
+            Bytes g = gdc_rewrite(pck.read(file, pf), {}, {{name, kGdcVietnamese}}, n);
+            if (!n) continue;
+            replace[pf.path] = std::move(g);
+            hits++;
+            log("  " + pf.path + ": doi ten ngon ngu '" + name + "' -> '" + kGdcVietnamese + "'");
+        } catch (const std::exception&) {
+            // a script this reader doesn't handle (other constant types): it can't hold the name list
+        }
+    }
+    if (!hits) log("  (khong thay ten '" + name + "' trong danh sach ngon ngu: trong game van chon '" + name + "')");
+}
+
 void Project::inject_godot(const LogFn& log) {
     std::map<std::string, std::vector<int>> byFile;
     std::map<int, std::map<std::string, std::string>> trBySource;
     {
         std::lock_guard<std::mutex> lk(mu);
         for (size_t i = 0; i < sources.size(); i++)
-            if (sources[i].enabled && sources[i].kind == "godotjson") byFile[sources[i].file].push_back((int)i);
+            if (sources[i].enabled && (sources[i].kind == "godotjson" || sources[i].kind == "godotgdc")) byFile[sources[i].file].push_back((int)i);
         for (auto& e : entries)
             if (e.src >= 0 && !e.vi.empty()) trBySource[e.src][e.key] = e.vi;
     }
@@ -1685,6 +2086,13 @@ void Project::inject_godot(const LogFn& log) {
                 if (!pf) throw ParseError("khong thay " + s.node + " trong " + file + ".bak");
                 Bytes b = pck.read(bak_of(live), *pf);
                 int n = 0;
+                if (s.kind == "godotgdc") {
+                    Bytes g = gdc_rewrite(b, trBySource[i], {}, n);
+                    if (n) replace[s.node] = std::move(g);
+                    log("  " + s.label() + ": ghi " + std::to_string(n) + " dong");
+                    if (n) rename_gdc_language(pck, bak_of(live), s.node, replace, log);
+                    continue;
+                }
                 std::string text = json_flat_apply(std::string(b.begin(), b.end()), trBySource[i], n);
                 if (n) replace[s.node] = Bytes(text.begin(), text.end());
                 log("  " + s.label() + ": ghi " + std::to_string(n) + " dong");
@@ -1798,14 +2206,17 @@ void Project::restore(const LogFn& log) {
     int n = 0;
     if (unreal) {
         // Never touches the original pak at all - "restore" is just deleting our own supplementary one.
-        fs::path outPak = unrealPak.parent_path() / "zzz_vi_P.pak";
-        if (!fs::exists(outPak, ec)) {
-            log("Chua co pak dich (" + pathstr(outPak) + ") de xoa.");
-            return;
+        std::vector<fs::path> ours{unrealPak.parent_path() / "zzz_vi_P.pak"};
+        for (const char* ext : {".utoc", ".ucas", ".pak"})
+            ours.push_back(unrealPak.parent_path() / (std::string(kUnrealTextMod) + ext));
+        for (auto& p : ours) {
+            if (!fs::exists(p, ec)) continue;
+            fs::remove(p, ec);
+            log(ec ? "  ! khong xoa duoc " + pathstr(p) + ": " + ec.message() : "Da xoa " + pathstr(p));
+            n++;
         }
-        fs::remove(outPak, ec);
-        log(ec ? "  ! khong xoa duoc " + pathstr(outPak) + ": " + ec.message()
-               : "Da xoa " + pathstr(outPak) + " (ban dich van con trong _unitytl.json). File pak goc khong bi dong vao.");
+        log(n ? "Ban dich van con trong _unitytl.json. File pak/utoc goc khong bi dong vao."
+              : "Chua co file dich nao trong " + pathstr(unrealPak.parent_path()) + " de xoa.");
         return;
     }
     if (renpy) {

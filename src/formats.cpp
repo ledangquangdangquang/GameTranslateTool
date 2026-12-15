@@ -240,10 +240,11 @@ std::string TextSource::label() const {
     std::string k = kind == "i2" ? "I2 Localization" : kind == "stringtable" ? "Unity Localization"
                   : kind == "json" ? "JSON da ngon ngu" : kind == "dialogue" ? "Dialogue System"
                   : kind == "gmini" ? "GameMaker INI" : kind == "gmjson" ? "GameMaker JSON"
-                  : kind == "gmcsv" ? "GameMaker CSV" : kind == "locstring" ? "LocalizedStringSO"
+                  : kind == "gmcsv" ? "GameMaker CSV" : kind == "gmstrg" ? "GameMaker chu trong code" : kind == "locstring" ? "LocalizedStringSO"
                   : kind == "bigtsv" ? "Bang TSV da ngon ngu" : kind == "godotjson" ? "Godot JSON" : kind == "renpytl" ? "Ren'Py tl"
                   : kind == "unityloc" ? "Localization CSV" : kind == "unitytr" ? "Translations JSON"
-                  : kind == "unitycsv" ? "Localization CSV (1 file/ngon ngu)" : kind == "unreallocres" ? "Unreal .locres" : kind;
+                  : kind == "unitycsv" ? "Localization CSV (1 file/ngon ngu)" : kind == "unityjsonloc" ? "Localization JSON" : kind == "unreallocres" ? "Unreal .locres"
+                  : kind == "unrealltd" ? "Unreal LocalizeTextData" : kind;
     std::string f = file;
     size_t sl = f.find_last_of("/\\");
     if (sl != std::string::npos) f = f.substr(sl + 1);

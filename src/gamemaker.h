@@ -57,3 +57,10 @@ std::u32string utf8_to_u32(const std::string& s);
 
 // A texture page blob (PNG or GameMaker QOI "fioq") -> BGRA pixels.
 bool gm_decode_texture(const uint8_t* p, size_t size, int& w, int& h, std::vector<uint8_t>& bgra);
+
+// ---- text compiled into the game's code (STRG chunk of data.win; Tales of the Moon has no text file).
+// Code refers to a string by its STRG id, assets point straight at the bytes, so a translation is appended
+// after the last chunk and only the id's STRG entry is repointed: asset names and the original bytes stay.
+std::vector<std::string> gm_strg_read(Bytes& d);                                   // all strings, by id
+std::map<uint32_t, std::string> gm_strg_english(const std::vector<std::string>& s);  // id -> English display text
+int gm_strg_apply(Bytes& d, const std::map<uint32_t, std::string>& tr);            // returns strings changed

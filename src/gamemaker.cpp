@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <set>
 
@@ -400,6 +401,20 @@ struct Win {
     std::string str(uint32_t p) const {
         uint32_t n = u32(p - 4);
         return std::string((const char*)&d[p], std::min<size_t>(n, d.size() - p));
+    }
+    // n zeroed bytes at the end of the last chunk (the runner follows pointers, it doesn't care which chunk
+    // holds a record or string); last chunk and FORM sizes are fixed up. Returns the 4-aligned offset.
+    uint32_t append(size_t n) {
+        auto last = std::max_element(chunks.begin(), chunks.end(),
+                                     [](const auto& a, const auto& b) { return a.second.first < b.second.first; });
+        if ((size_t)last->second.first + last->second.second != d.size()) throw ParseError("data.win: co du lieu sau chunk cuoi");
+        size_t at = (d.size() + 3) & ~(size_t)3;
+        if (at + n > 0xFFFFFFFFull) throw ParseError("data.win qua 4 GB");
+        d.resize(at + n, 0);
+        last->second.second = (uint32_t)(d.size() - last->second.first);
+        w32(last->second.first - 4, last->second.second);
+        w32(4, (uint32_t)(d.size() - 8));
+        return (uint32_t)at;
     }
     bool in(const char* name, uint32_t p) const {
         auto it = chunks.find(name);
@@ -1178,10 +1193,11 @@ bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string
         uint16_t ownPage = w.u16(R.tpag + 20);
         if (perPage[ownPage] == 1 && pages[ownPage].blob) slot = {R.tpag, true};
         else
+            // a whole page is shared: its fonts are packed together and all use the full-page TPAG item
             for (const Slot& s : pool)
-                if (!usedTpag.count(s.tpag) && (s.whole || decoded(w.u16(s.tpag + 20)))) { slot = s; break; }
-        if (D < 0 || !slot.tpag) {
-            log("  ! font " + R.name + ": het cho trong (can them font CJK de muon) - bo qua");
+                if (s.whole || (!usedTpag.count(s.tpag) && decoded(w.u16(s.tpag + 20)))) { slot = s; break; }
+        if (!slot.tpag) {  // D < 0 is fine: the glyph table then goes into a new record at the end of the file
+            log("  ! font " + R.name + ": het cho trong (khong con trang texture CJK) - bo qua");
             continue;
         }
 
@@ -1272,7 +1288,7 @@ bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string
             }
             if (!copied) j.miss += c < 0x80 ? std::string(1, (char)c) : "U+" + std::to_string((unsigned)c) + " ";
         }
-        usedDonor.insert(D);
+        if (D >= 0) usedDonor.insert(D);
         usedTpag.insert(slot.tpag);
         jobs.push_back(std::move(j));
     }
@@ -1344,7 +1360,6 @@ bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string
         w.w32(P.entry + 16, H);
         for (Job* j : js) {
             Font& R = fonts[j->r];
-            Font& Dn = fonts[j->d];
             uint32_t tpag = j->slot.tpag;
             if (whole) {  // TPAG item: the whole page; glyph coordinates are page coordinates
                 uint16_t item[10] = {0, 0, (uint16_t)W, (uint16_t)H, 0, 0, (uint16_t)W, (uint16_t)H, (uint16_t)W, (uint16_t)H};
@@ -1352,14 +1367,15 @@ bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string
             } else {  // TPAG item unchanged; glyph coordinates relative to its rectangle
                 for (auto& g : j->gs) g.x -= w.u16(tpag), g.y -= w.u16(tpag + 2);
             }
-            // glyph table into the donor record: header copied from the recipient (name, size, ascender...)
-            uint32_t at = Dn.rec;
-            uint32_t dnName = w.u32(Dn.rec), dnDisp = w.u32(Dn.rec + 4);
+            // glyph table into the donor record (or a new one at the end of the file when no donor was big
+            // enough - Tales of the Moon): header copied from the recipient (name, size, ascender...)
+            uint32_t n = (uint32_t)j->gs.size();
+            uint32_t at = j->d >= 0 ? fonts[j->d].rec : w.append(R.hdr + 4 + (size_t)n * (4 + G));
+            uint32_t dnName = w.u32(at), dnDisp = w.u32(at + 4);
             std::vector<uint8_t> hdr(data.begin() + R.rec, data.begin() + R.rec + R.hdr);
             std::memcpy(&data[at], hdr.data(), hdr.size());
             w.w32(at + R.tpagField, tpag);
             if (R.hdr >= 56 && j->cellH != R.cellH && w.u32(at + 52)) w.w32(at + 52, j->cellH);  // lineHeight
-            uint32_t n = (uint32_t)j->gs.size();
             w.w32(at + R.hdr, n);
             uint32_t glyphs = at + R.hdr + 4 + 4 * n;
             for (uint32_t i = 0; i < n; i++) {
@@ -1376,16 +1392,18 @@ bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string
                 if (G == 18) w.w16(q + 14, 0);
                 w.w16(q + G - 2, 0);  // no kerning pairs
             }
-            // swap the FONT table entries; the old record takes the donor's name so names stay unique
-            w.w32(fo + 4 + 4 * R.index, Dn.rec);
-            w.w32(fo + 4 + 4 * Dn.index, R.rec);
-            w.w32(R.rec, dnName);
-            w.w32(R.rec + 4, dnDisp);
+            w.w32(fo + 4 + 4 * R.index, at);
+            if (j->d >= 0) {  // swap the FONT table entries; the old record takes the donor's name so names stay unique
+                w.w32(fo + 4 + 4 * fonts[j->d].index, R.rec);
+                w.w32(R.rec, dnName);
+                w.w32(R.rec + 4, dnDisp);
+            }
             patched++;
             log("  font " + R.name + " (" + R.display + ") -> " + j->face + " " + j->info + ", " + std::to_string(n) +
                 " chu, trang " + std::to_string(pg) + (whole ? " " + std::to_string(W) + "x" + std::to_string(H) : " (vung cu)") +
-                ", PNG " + std::to_string(png.size() / 1024) + "/" + std::to_string(P.blobSize / 1024) +
-                " KB (muon cho cua " + Dn.name + ")" + (j->miss.empty() ? "" : ". Font thieu: " + j->miss));
+                ", PNG " + std::to_string(png.size() / 1024) + "/" + std::to_string(P.blobSize / 1024) + " KB (" +
+                (j->d >= 0 ? "muon cho cua " + fonts[j->d].name : std::string("ban ghi moi cuoi file")) + ")" +
+                (j->miss.empty() ? "" : ". Font thieu: " + j->miss));
         }
         P.blobSize = (uint32_t)png.size();
     }
@@ -1405,4 +1423,79 @@ std::string gm_fold_3byte(const std::string& utf8) {
         else out += "?";
     }
     return out;
+}
+
+// ------------------------------------------------------------------ data.win STRG (text compiled into code)
+std::vector<std::string> gm_strg_read(Bytes& d) {
+    Win w(d);
+    auto st = w.chunks.find("STRG");
+    if (st == w.chunks.end()) throw ParseError("data.win thieu chunk STRG");
+    uint32_t base = st->second.first, count = w.u32(base);
+    std::vector<std::string> out;
+    for (uint32_t i = 0; i < count; i++) out.push_back(w.str(w.u32(base + 4 + 4 * i) + 4));
+    return out;
+}
+
+// Display text, not an identifier (set_en, oPlayer, languages) or a number.
+static bool gm_text_like(const std::string& s) {
+    int letters = 0;
+    bool space = false;
+    for (unsigned char c : s) {
+        if (std::isalpha(c) || c >= 0x80) letters++;
+        if (c == ' ') space = true;
+    }
+    if (letters < 2) return false;
+    return space || (std::isupper((unsigned char)s[0]) && s.find('_') == std::string::npos);
+}
+
+static bool gm_lang_marker(const std::string& s) {  // set_de, set_en, set_pt_br
+    auto lc = [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; i++)
+            if (s[i] < 'a' || s[i] > 'z') return false;
+        return true;
+    };
+    return s.rfind("set_", 0) == 0 && ((s.size() == 6 && lc(4, 6)) || (s.size() == 9 && lc(4, 6) && s[6] == '_' && lc(7, 9)));
+}
+
+std::map<uint32_t, std::string> gm_strg_english(const std::vector<std::string>& s) {
+    std::map<uint32_t, std::string> out;
+    // Tales of the Moon: one function per language (set_de, set_en, ...); a function's new strings come
+    // right before its name, so the English text is the block between the previous marker and "set_en".
+    auto en = std::find(s.begin(), s.end(), "set_en");
+    if (en != s.end()) {
+        size_t a = 0, b = (size_t)(en - s.begin());
+        for (size_t i = b; i-- > 0;)
+            if (gm_lang_marker(s[i])) {
+                a = i + 1;
+                break;
+            }
+        if (a > 0) {
+            for (size_t i = a; i < b; i++)
+                if (gm_text_like(s[i])) out[(uint32_t)i] = s[i];
+            if (!out.empty()) return out;
+        }
+    }
+    // shortcut: otherwise every ASCII string with a space; misses one-word labels, add a rule per game if needed
+    for (size_t i = 0; i < s.size(); i++)
+        if (s[i].find(' ') != std::string::npos && gm_text_like(s[i]) &&
+            std::all_of(s[i].begin(), s[i].end(), [](unsigned char c) { return c < 0x80; }))
+            out[(uint32_t)i] = s[i];
+    return out;
+}
+
+int gm_strg_apply(Bytes& d, const std::map<uint32_t, std::string>& tr) {
+    Win w(d);
+    auto st = w.chunks.find("STRG");
+    if (st == w.chunks.end()) throw ParseError("data.win thieu chunk STRG");
+    uint32_t base = st->second.first, count = w.u32(base);
+    int n = 0;
+    for (auto& [id, text] : tr) {
+        if (id >= count || w.str(w.u32(base + 4 + 4 * id) + 4) == text) continue;
+        uint32_t at = w.append(4 + text.size() + 1);  // length, bytes, NUL - same layout as STRG
+        w.w32(at, (uint32_t)text.size());
+        std::memcpy(&d[at + 4], text.data(), text.size());
+        w.w32(base + 4 + 4 * id, at);
+        n++;
+    }
+    return n;
 }

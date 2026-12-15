@@ -24,6 +24,7 @@ using LogCb = std::function<void(const std::string&)>;
 
 struct UnrealTools {
     fs::path repak, unrealLocres;
+    fs::path retoc;  // optional (github.com/trumank/retoc): IoStore .utoc/.ucas <-> legacy .uasset/.uexp
     bool ok() const { return !repak.empty() && !unrealLocres.empty(); }
 };
 // Looks for tools/repak.exe and tools/UnrealLocres.exe next to the running exe (and up to 4 parent
@@ -79,6 +80,40 @@ void unreal_patch_fonts(const UnrealTools& tools, const fs::path& pak, const std
 // (version V11, uncompressed - matches every Unreal pak seen so far; a game on an older/newer engine
 // version may need a different --version, not auto-detected).
 bool unreal_pack(const UnrealTools& tools, const fs::path& inputDir, const fs::path& outPak, const LogCb& log);
+
+// ---- IoStore games whose text isn't in any .locres (Drunken Goddess Reflux, UE 5.8): the developer's own
+// "LocalizeSystem" plugin keeps every string in DA_LocalizeTextData_*.uasset data assets inside the
+// .utoc/.ucas container, one row per key with one column per language. The game reads the column of the
+// selected language, so we overwrite the "en" column in place - no culture switch needed - and ship the
+// edited assets as a separate zzz_vitext_P IoStore mod built by retoc (confirmed in-game 2026-12-14).
+constexpr const char* kUnrealTextMod = "zzz_vitext_P";
+
+// Hard-links the game's own containers (everything in `paksDir` except our zzz_* mods) into `outDir`, so
+// retoc reads the originals: given the real Paks folder it would pick up our already-translated mod.
+bool unreal_link_original_containers(const fs::path& paksDir, const fs::path& outDir, const LogCb& log);
+// retoc to-legacy: every asset whose name contains `filter`, under `outDir` at its pak-relative path.
+bool unreal_zen_to_legacy(const UnrealTools& tools, const fs::path& containersDir, const std::string& filter,
+                          const fs::path& outDir, const LogCb& log);
+// retoc to-zen: legacy assets under `inDir` -> `outUtoc` (+ .ucas/.pak next to it).
+bool unreal_legacy_to_zen(const UnrealTools& tools, const fs::path& inDir, const fs::path& outUtoc,
+                          const std::string& version, const LogCb& log);
+// "UE5_7"-style version for retoc, read from the "++UE5+Release-5.N" string in
+// <projectDir>/Binaries/<platform>/*-Shipping*; "" if not found.
+std::string unreal_engine_version(const fs::path& projectDir);
+
+// LocalizeTextData export (unversioned properties): Languages TArray<FString>, then
+// Rows TArray<{Key FString, Texts TArray<FString>}> with Texts indexed like Languages. Strings are UTF-8.
+struct LocalizeTextData {
+    std::vector<std::string> langs;
+    std::vector<std::pair<std::string, std::vector<std::string>>> rows;
+    Bytes tail;  // bytes after the export (padding + package tag), copied back verbatim
+};
+// false if the bytes don't match that exact layout (some other asset type) - never throws.
+bool ltd_parse(const Bytes& uexp, LocalizeTextData& out);
+Bytes ltd_build(const LocalizeTextData& d);  // ltd_build(ltd_parse(x)) == x byte for byte
+// Rewrites the export SerialSize and BulkDataStartOffset in the legacy .uasset header after the .uexp
+// changed size. false if either old value isn't found exactly once (header layout we don't know).
+bool ltd_fix_header(Bytes& uasset, size_t oldUexpSize, size_t newUexpSize);
 
 // %LOCALAPPDATA%/<projectName>/Saved/Config/WindowsNoEditor/Engine.ini
 fs::path unreal_engine_ini(const std::string& projectName);

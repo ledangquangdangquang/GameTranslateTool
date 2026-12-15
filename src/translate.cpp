@@ -159,6 +159,14 @@ static size_t cond_prefix(const std::string& b) {
     }
 }
 
+// printf-style specifier: %s %d %.1f %% (Godot's String % array, RIPE.ME: "%s cards sell for x1.4!").
+// No 'i' / 'u': "50%increase"-style text is more likely than %i in a game string.
+static size_t printf_end(const std::string& s, size_t i) {
+    size_t j = i + 1;
+    while (j < s.size() && std::strchr("-+0123456789.", s[j]) && s[j]) j++;
+    return j < s.size() && s[j] && std::strchr("sdfxXc%", s[j]) ? j : 0;
+}
+
 // [begin, end) of every tag, in order
 static std::vector<std::pair<size_t, size_t>> tag_spans(const std::string& s) {
     std::vector<std::pair<size_t, size_t>> out;
@@ -168,6 +176,7 @@ static std::vector<std::pair<size_t, size_t>> tag_spans(const std::string& s) {
             size_t g = s.find('>', i + 1);
             if (g != std::string::npos && s.find('<', i + 1) > g) e = g;
         } else if (s[i] == '{') e = placeholder_end(s, i);
+        else if (s[i] == '%') e = printf_end(s, i);
         else e = scribble_end(s, i);
         if (e) {
             out.push_back({i, e + 1});

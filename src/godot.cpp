@@ -2,6 +2,7 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <cstdio>
 
 #include "platform.h"
@@ -41,12 +42,31 @@ struct File {
     }
     uint32_t u32() { uint8_t b[4]; get(b, 4); return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24; }
     uint64_t u64() { uint64_t lo = u32(); return lo | (uint64_t)u32() << 32; }
+    void put_u32(uint32_t v) {
+        uint8_t b[4];
+        for (int i = 0; i < 4; i++) b[i] = (uint8_t)(v >> (8 * i));
+        put(b, 4);
+    }
     void put_u64(uint64_t v) {
         uint8_t b[8];
         for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i));
         put(b, 8);
     }
 };
+
+// Pack embedded in an executable: the file ends with u64 pack size + "GDPC" (Godot reads it from there).
+bool embedded_start(File& f, uint64_t& start) {
+    uint64_t n = f.size();
+    if (n < 64) return false;
+    f.seek(n - 4);
+    if (f.u32() != kMagic) return false;
+    f.seek(n - 12);
+    uint64_t ds = f.u64();
+    if (ds + 12 > n) return false;
+    start = n - 12 - ds;
+    f.seek(start);
+    return f.u32() == kMagic;
+}
 
 }  // namespace
 
@@ -60,14 +80,24 @@ bool Pck::is_pck(const fs::path& p) {
     uint8_t b[4] = {};
     bool ok = fread(b, 1, 4, f) == 4 && (b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24) == kMagic;
     fclose(f);
-    return ok;
+    if (ok) return true;
+    try {
+        File ff(p, "rb");
+        uint64_t start = 0;
+        return embedded_start(ff, start);
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 Pck Pck::load(const fs::path& p) {
     File f(p, "rb");
     Pck k;
     k.fileSize = f.size();
-    if (f.u32() != kMagic) throw ParseError("khong phai file .pck cua Godot (thieu GDPC)");
+    if (f.u32() != kMagic) {
+        if (!embedded_start(f, k.start)) throw ParseError("khong phai file .pck cua Godot (thieu GDPC)");
+        k.embedded = true;
+    }
     k.version = f.u32();
     k.major = f.u32();
     k.minor = f.u32();
@@ -77,7 +107,8 @@ Pck Pck::load(const fs::path& p) {
     k.flags = f.u32();
     if (k.flags & (kDirEncrypted | kSparseBundle)) throw ParseError(".pck ma hoa / sparse bundle: chua ho tro");
     k.fileBase = f.u64();
-    if (k.version >= 3) f.seek(f.u64());  // directory offset (data comes first, directory at the end)
+    if (k.flags & 2) k.fileBase += k.start;  // PACK_REL_FILEBASE (always set for an embedded pack)
+    if (k.version >= 3) f.seek(k.start + f.u64());  // directory offset (data comes first, directory at the end)
     else for (int i = 0; i < 16; i++) f.u32();  // V2: reserved, directory right after the header
     uint32_t count = f.u32();
     k.files.reserve(count);
@@ -129,6 +160,15 @@ bool godot_find_pck(const fs::path& dir, fs::path& pck) {
             return true;
         }
         if (any.empty()) any = p;
+    }
+    if (any.empty()) {  // no .pck: the pack embedded in the game's .exe
+        for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const fs::path& p = it->path();
+            if (it->is_regular_file(ec) && (p.extension() == ".exe" || p.extension() == ".EXE") && Pck::is_pck(p)) {
+                any = p;
+                break;
+            }
+        }
     }
     if (any.empty()) return false;
     pck = any;
@@ -305,6 +345,7 @@ void pck_write(const fs::path& in, const Pck& pck, const std::map<std::string, B
         File f(tmp, "r+b");
         uint64_t end = f.size();
         if (end != pck.fileSize) throw ParseError("file .pck goc da thay doi kich thuoc");
+        if (pck.embedded) end -= 12;  // the trailer goes behind the new data
         for (auto& [e, data] : todo) {
             uint64_t at = (end + 15) / 16 * 16;  // Godot keeps file data 16-byte aligned
             static const uint8_t zero[16] = {};
@@ -319,6 +360,14 @@ void pck_write(const fs::path& in, const Pck& pck, const std::map<std::string, B
             f.put_u64(data->size());
             f.put(md5, 16);
         }
+        if (pck.embedded) {
+            static const uint8_t zero[16] = {};
+            f.seek(end);
+            if (end + 12 < pck.fileSize) f.put(zero, (size_t)(pck.fileSize - 12 - end));  // nothing replaced
+            end = std::max(end, pck.fileSize - 12);
+            f.put_u64(end - pck.start);
+            f.put_u32(kMagic);
+        }
     } catch (...) {
         std::error_code ec;
         fs::remove(tmp, ec);
@@ -330,4 +379,186 @@ void pck_write(const fs::path& in, const Pck& pck, const std::map<std::string, B
         fs::remove(out, ec);
         fs::rename(tmp, out);
     }
+}
+
+// ------------------------------------------------------------------ compiled GDScript (.gdc)
+namespace {
+
+// Layout of modules/gdscript/gdscript_tokenizer_buffer.cpp (TOKENIZER_VERSION 100/101, Godot 4.3-4.7):
+// "GDSC", version, decompressed size (0 = stored plain) + zstd stream of: identifier/constant/line/token
+// counts, identifiers (UTF-32 ^ 0xB6), constants (encode_variant), line map, column map, tokens. A token
+// is u32 type|index<<8|0x80 + u32 line (8 bytes), or 1 byte type + u32 line for one without type bits.
+const uint32_t kTokByte = 0x80, kTokMask = 0x7F;
+// Token::Type values that stayed put from 4.3 to 4.7 (COLON did not: 83 -> 84, so it is read off the data)
+const uint32_t kTokLiteral = 3, kTokBraceOpen = 75, kTokComma = 79;
+
+struct Gdc {
+    uint32_t version = 0;
+    Bytes idents;                       // identifier table, as stored
+    std::vector<Bytes> consts;          // encoded Variants, as stored
+    std::vector<char> isStr;            // constant is a String
+    std::vector<std::string> str;       // its text
+    Bytes maps;                         // line + column maps, as stored
+    uint32_t lineCount = 0;
+    struct Tok { uint32_t v, line; bool wide; };
+    std::vector<Tok> toks;
+    uint32_t type(size_t i) const { return i < toks.size() ? toks[i].v & kTokMask : ~0u; }
+    uint32_t index(size_t i) const { return toks[i].v >> 8; }
+    bool str_lit(size_t i) const { return type(i) == kTokLiteral && index(i) < isStr.size() && isStr[index(i)]; }
+};
+
+bool gdc_parse(const Bytes& in, Gdc& g) {
+    if (in.size() < 12 || std::memcmp(in.data(), "GDSC", 4) != 0) return false;
+    g.version = le32(in, 4);
+    if (g.version != 100 && g.version != 101) return false;
+    uint32_t plain = le32(in, 8);
+    Bytes c;
+    if (!plain) c.assign(in.begin() + 12, in.end());
+    else {
+        c.resize(plain);
+        size_t got = ZSTD_decompress(c.data(), plain, in.data() + 12, in.size() - 12);
+        if (ZSTD_isError(got) || got != plain) return false;
+    }
+    try {
+        uint32_t nid = le32(c, 0), ncon = le32(c, 4), nline = le32(c, 8), ntok = le32(c, 12);
+        size_t p = 16;
+        for (uint32_t i = 0; i < nid; i++) p += 4 + 4ull * le32(c, p);
+        if (p > c.size()) return false;
+        g.idents.assign(c.begin() + 16, c.begin() + p);
+        for (uint32_t i = 0; i < ncon; i++) {
+            uint32_t t = le32(c, p);
+            size_t len;
+            bool text = false;
+            switch (t & 0xFF) {
+                case 0: len = 4; break;                                     // null
+                case 1: len = 8; break;                                     // bool
+                case 2: case 3: len = 4 + ((t & 0x10000) ? 8 : 4); break;   // int / float (64-bit flag)
+                case 4: case 21: {                                          // String / StringName
+                    uint32_t n = le32(c, p + 4);
+                    len = 8 + (n + 3) / 4 * 4;
+                    text = (t & 0xFF) == 4;
+                    if (p + 8 + n > c.size()) return false;
+                    g.str.emplace_back((const char*)c.data() + p + 8, n);
+                    break;
+                }
+                default: return false;  // NodePath literal etc.: no text table here
+            }
+            if (!text && (t & 0xFF) != 21) g.str.emplace_back();
+            if (p + len > c.size()) return false;
+            g.consts.emplace_back(c.begin() + p, c.begin() + p + len);
+            g.isStr.push_back(text);
+            p += len;
+        }
+        g.lineCount = nline;
+        if (p + 16ull * nline > c.size()) return false;
+        g.maps.assign(c.begin() + p, c.begin() + p + 16ull * nline);
+        p += 16ull * nline;
+        g.toks.reserve(ntok);
+        for (uint32_t i = 0; i < ntok; i++) {
+            if (p >= c.size()) return false;
+            if (c[p] & kTokByte) {
+                g.toks.push_back({le32(c, p) & ~kTokByte, le32(c, p + 4), true});
+                p += 8;
+            } else {
+                g.toks.push_back({c[p], le32(c, p + 1), false});
+                p += 5;
+            }
+        }
+        return p == c.size();
+    } catch (const ParseError&) {
+        return false;
+    }
+}
+
+// Every `"key": "value"` of every dictionary literal: calls f(key token, value token)
+template <class F>
+void gdc_each_pair(const Gdc& g, F f) {
+    for (size_t i = 0; i + 3 < g.toks.size(); i++) {
+        if (g.type(i) != kTokBraceOpen || !g.str_lit(i + 1) || g.type(i + 3) != kTokLiteral) continue;
+        uint32_t colon = g.type(i + 2);
+        size_t j = i + 1;
+        while (g.type(j) == kTokLiteral && g.type(j + 1) == colon && g.type(j + 2) == kTokLiteral) {
+            if (g.str_lit(j) && g.str_lit(j + 2)) f(j, j + 2);
+            j += 3;
+            if (g.type(j) != kTokComma) break;
+            j++;
+        }
+        i = j - 1;
+    }
+}
+
+}  // namespace
+
+bool gdc_string_pairs(const Bytes& gdc, GdcPairs& pairs) {
+    Gdc g;
+    if (!gdc_parse(gdc, g)) return false;
+    pairs.clear();
+    gdc_each_pair(g, [&](size_t k, size_t v) { pairs.push_back({g.str[g.index(k)], g.str[g.index(v)]}); });
+    return true;
+}
+
+Bytes gdc_rewrite(const Bytes& gdc, const std::map<std::string, std::string>& valueByKey,
+                  const std::map<std::string, std::string>& rename, int& n) {
+    Gdc g;
+    if (!gdc_parse(gdc, g)) throw ParseError("khong doc duoc script .gdc");
+    auto encode = [](const std::string& s) {
+        Bytes b(8 + (s.size() + 3) / 4 * 4, 0);
+        set_le32(b, 0, 4);
+        set_le32(b, 4, (uint32_t)s.size());
+        std::memcpy(b.data() + 8, s.data(), s.size());
+        return b;
+    };
+    int renamed = 0;
+    for (size_t i = 0; i < g.consts.size(); i++) {
+        auto r = g.isStr[i] ? rename.find(g.str[i]) : rename.end();
+
+        if (r == rename.end()) continue;
+        g.consts[i] = encode(r->second);
+        g.str[i] = r->second;
+        renamed++;
+    }
+    // A key and its value can share one constant ("LEVEL UP": "LEVEL UP"), so a new value gets a new
+    // constant and only the value token is pointed at it.
+    std::map<std::string, uint32_t> added;
+    n = renamed;
+    gdc_each_pair(g, [&](size_t k, size_t v) {
+        auto t = valueByKey.find(g.str[g.index(k)]);
+        if (t == valueByKey.end() || t->second == g.str[g.index(v)]) return;
+        auto a = added.find(t->second);
+        if (a == added.end()) {
+            a = added.emplace(t->second, (uint32_t)g.consts.size()).first;
+            g.consts.push_back(encode(t->second));
+            g.isStr.push_back(1);
+            g.str.push_back(t->second);
+        }
+        g.toks[v].v = kTokLiteral | a->second << 8;
+        g.toks[v].wide = true;
+        n++;
+    });
+    Bytes c(16);
+    uint32_t nid = 0;
+    for (size_t p = 0; p < g.idents.size(); p += 4 + 4ull * le32(g.idents, p)) nid++;
+    set_le32(c, 0, nid);
+    set_le32(c, 4, (uint32_t)g.consts.size());
+    set_le32(c, 8, g.lineCount);
+    set_le32(c, 12, (uint32_t)g.toks.size());
+    c.insert(c.end(), g.idents.begin(), g.idents.end());
+    for (auto& k : g.consts) c.insert(c.end(), k.begin(), k.end());
+    c.insert(c.end(), g.maps.begin(), g.maps.end());
+    for (auto& t : g.toks) {
+        size_t at = c.size();
+        if (t.wide) {
+            c.resize(at + 8);
+            set_le32(c, at, t.v | kTokByte);
+            set_le32(c, at + 4, t.line);
+        } else {
+            c.resize(at + 5);
+            c[at] = (uint8_t)t.v;
+            set_le32(c, at + 1, t.line);
+        }
+    }
+    Bytes out{'G', 'D', 'S', 'C', 0, 0, 0, 0, 0, 0, 0, 0};
+    set_le32(out, 4, g.version);
+    out.insert(out.end(), c.begin(), c.end());
+    return out;
 }

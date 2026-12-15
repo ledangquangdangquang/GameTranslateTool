@@ -9,6 +9,8 @@
 #include "formats.h"
 #include "translate.h"
 
+struct UnrealTools;
+
 struct Entry {
     std::string id;  // file|node|pathId|key
     int src = -1;
@@ -106,6 +108,9 @@ private:
     void inject_gm(const LogFn& log);
     void scan_godot(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
     void inject_godot(const LogFn& log);
+    void scan_godot_gdc(const struct Pck& orig, const fs::path& origPath, const struct Pck& cur, const fs::path& live,
+                        bool hasBak, const std::map<std::string, TextSource>& prev, std::vector<TextSource>& found,
+                        std::vector<Entry>& entries, const LogFn& log);
     void scan_renpy(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
     void inject_renpy(const LogFn& log);
     void scan_unity_loc(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
@@ -114,9 +119,16 @@ private:
     void inject_unity_tr(const LogFn& log);
     void scan_unity_csv(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
     void inject_unity_csv(const LogFn& log);
+    void scan_unity_jsonloc(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
+    void inject_unity_jsonloc(const LogFn& log);
     void inject_unity_fonts(const LogFn& log);
     void scan_unreal(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
     void inject_unreal(const LogFn& log);
+    void scan_unreal_locres(const UnrealTools& tools,
+                            const std::function<void(TextSource, const std::vector<std::pair<std::string, std::string>>&)>& add_source,
+                            const LogFn& log);
+    void inject_unreal_locres(const LogFn& log);
+    void inject_unreal_ltd(const LogFn& log);
     fs::path unity_loc_live() const;
     fs::path unity_tr_live() const;
     std::string rel(const fs::path& p) const;

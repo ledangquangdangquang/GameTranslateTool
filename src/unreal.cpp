@@ -8,6 +8,8 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -196,9 +198,13 @@ UnrealTools find_unreal_tools() {
         if (t.repak.empty() && fs::exists(tools / "repak", ec)) t.repak = tools / "repak";
         if (t.unrealLocres.empty() && fs::exists(tools / "UnrealLocres", ec)) t.unrealLocres = tools / "UnrealLocres";
 #endif
+#ifndef _WIN32
+        if (t.retoc.empty() && fs::exists(tools / "retoc", ec)) t.retoc = tools / "retoc";
+#endif
         if (t.repak.empty() && fs::exists(tools / "repak.exe", ec)) t.repak = tools / "repak.exe";
         if (t.unrealLocres.empty() && fs::exists(tools / "UnrealLocres.exe", ec)) t.unrealLocres = tools / "UnrealLocres.exe";
-        if (!t.repak.empty() && !t.unrealLocres.empty()) break;
+        if (t.retoc.empty() && fs::exists(tools / "retoc.exe", ec)) t.retoc = tools / "retoc.exe";
+        if (!t.repak.empty() && !t.unrealLocres.empty() && !t.retoc.empty()) break;
     }
     return t;
 }
@@ -416,6 +422,191 @@ bool unreal_pack(const UnrealTools& tools, const fs::path& inputDir, const fs::p
     int code = run_capture(tools.repak, {L"pack", L"--version", L"V11", inputDir.wstring(), outPak.wstring()}, out);
     log("  " + trim(out));
     return code == 0;
+}
+
+bool unreal_link_original_containers(const fs::path& paksDir, const fs::path& outDir, const LogCb& log) {
+    std::error_code ec;
+    fs::remove_all(outDir, ec);
+    fs::create_directories(outDir, ec);
+    int n = 0;
+    for (auto it = fs::directory_iterator(paksDir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::string name = pathstr(it->path().filename());
+        std::string ext = lower(pathstr(it->path().extension()));
+        if (!it->is_regular_file() || lower(name).rfind("zzz_", 0) == 0) continue;
+        if (ext != ".utoc" && ext != ".ucas") continue;
+        std::error_code lec;
+        fs::create_hard_link(it->path(), outDir / it->path().filename(), lec);
+        if (lec) fs::copy_file(it->path(), outDir / it->path().filename(), lec);  // other volume: plain copy
+        if (lec) {
+            log("  ! khong lien ket/chep duoc " + name + ": " + lec.message());
+            return false;
+        }
+        n++;
+    }
+    return n > 0;
+}
+
+bool unreal_zen_to_legacy(const UnrealTools& tools, const fs::path& containersDir, const std::string& filter,
+                          const fs::path& outDir, const LogCb& log) {
+    std::error_code ec;
+    fs::remove_all(outDir, ec);
+    std::string out;
+    int code = run_capture(tools.retoc, {L"to-legacy", L"--no-shaders", L"-f", to_wide(filter), containersDir.wstring(), outDir.wstring()}, out);
+    if (code != 0) {
+        log("  ! retoc to-legacy loi (" + std::to_string(code) + "): " + trim(out));
+        return false;
+    }
+    return true;
+}
+
+bool unreal_legacy_to_zen(const UnrealTools& tools, const fs::path& inDir, const fs::path& outUtoc,
+                          const std::string& version, const LogCb& log) {
+    std::string out;
+    int code = run_capture(tools.retoc, {L"to-zen", L"--version", to_wide(version), inDir.wstring(), outUtoc.wstring()}, out);
+    if (code != 0) log("  ! retoc to-zen loi (" + std::to_string(code) + "): " + trim(out));
+    return code == 0;
+}
+
+std::string unreal_engine_version(const fs::path& projectDir) {
+    std::error_code ec;
+    std::string tag;  // stored as a UTF-16LE string literal in the exe
+    for (char c : std::string("++UE5+Release-5.")) tag += {c, '\0'};
+    std::vector<fs::path> exes;
+    for (auto pl = fs::directory_iterator(projectDir / "Binaries", ec); !ec && pl != fs::directory_iterator(); pl.increment(ec)) {
+        std::error_code ec2;
+        for (auto it = fs::directory_iterator(pl->path(), ec2); !ec2 && it != fs::directory_iterator(); it.increment(ec2))
+            if (lower(pathstr(it->path().filename())).find("-shipping") != std::string::npos) exes.push_back(it->path());
+    }
+    for (auto& exe : exes) {
+        Bytes b = read_file(exe);
+        auto p = std::search(b.begin(), b.end(), tag.begin(), tag.end());
+        size_t o = (size_t)(p - b.begin()) + tag.size();
+        if (p == b.end() || o + 1 >= b.size() || !std::isdigit(b[o]) || b[o + 1]) continue;
+        int minor = b[o] - '0';
+        if (o + 3 < b.size() && std::isdigit(b[o + 2]) && !b[o + 3]) minor = minor * 10 + (b[o + 2] - '0');
+        // shortcut: retoc v0.1.5 knows up to UE5_7; 5.8's zen asset format matched 5.7 byte-for-byte on
+        // Drunken Goddess Reflux. Raise the cap when a newer retoc ships.
+        return "UE5_" + std::to_string(std::min(minor, 7));
+    }
+    return "";
+}
+
+namespace {
+
+bool rd_i32(const Bytes& b, size_t& o, int32_t& v) {
+    if (o + 4 > b.size()) return false;
+    std::memcpy(&v, b.data() + o, 4);
+    o += 4;
+    return true;
+}
+
+bool rd_u16(const Bytes& b, size_t& o, uint16_t& v) {
+    if (o + 2 > b.size()) return false;
+    std::memcpy(&v, b.data() + o, 2);
+    o += 2;
+    return true;
+}
+
+// FString: int32 length incl. terminator; > 0 = 1-byte chars (Latin-1), < 0 = UTF-16 code units.
+bool rd_fstring(const Bytes& b, size_t& o, std::string& s) {
+    int32_t n;
+    if (!rd_i32(b, o, n)) return false;
+    s.clear();
+    if (n == 0) return true;
+    if (n > 0) {
+        if (o + (size_t)n > b.size()) return false;
+        for (int32_t i = 0; i < n - 1; i++) plat::utf8_append(s, (char32_t)b[o + i]);
+        o += (size_t)n;
+    } else {
+        size_t units = (size_t)-(int64_t)n;
+        if (o + units * 2 > b.size()) return false;
+        std::u16string w(units - 1, u'\0');
+        std::memcpy(w.data(), b.data() + o, (units - 1) * 2);
+        s = plat::utf16_to_utf8(w);
+        o += units * 2;
+    }
+    return true;
+}
+
+void put_i32(Bytes& b, int32_t v) { b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + 4); }
+void put_u16(Bytes& b, uint16_t v) { b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + 2); }
+
+// Same rule as UE's FString serializer: 1-byte only if pure ASCII, else UTF-16.
+void put_fstring(Bytes& b, const std::string& s) {
+    if (s.empty()) return put_i32(b, 0);
+    bool ascii = true;
+    for (unsigned char c : s) ascii = ascii && c < 0x80;
+    if (ascii) {
+        put_i32(b, (int32_t)s.size() + 1);
+        b.insert(b.end(), s.begin(), s.end());
+        b.push_back(0);
+        return;
+    }
+    std::u16string w = plat::utf8_to_utf16(s);
+    put_i32(b, -(int32_t)(w.size() + 1));
+    b.insert(b.end(), (const uint8_t*)w.data(), (const uint8_t*)(w.data() + w.size()));
+    put_u16(b, 0);
+}
+
+constexpr uint16_t kLtdHeader = 0x0501;  // unversioned header: properties #1,#2 present, last fragment
+constexpr uint16_t kLtdRowHeader = 0x0500;  // row struct: its 2 properties present
+
+}  // namespace
+
+bool ltd_parse(const Bytes& b, LocalizeTextData& d) {
+    d = {};
+    size_t o = 0;
+    uint16_t h;
+    int32_t n;
+    if (!rd_u16(b, o, h) || h != kLtdHeader || !rd_i32(b, o, n) || n <= 0 || n > 64) return false;
+    d.langs.resize((size_t)n);
+    for (auto& l : d.langs)
+        if (!rd_fstring(b, o, l)) return false;
+    if (!rd_i32(b, o, n) || n < 0 || (size_t)n > b.size()) return false;
+    d.rows.resize((size_t)n);
+    for (auto& [key, texts] : d.rows) {
+        int32_t m;
+        if (!rd_u16(b, o, h) || h != kLtdRowHeader || !rd_fstring(b, o, key) || !rd_i32(b, o, m) || m < 0 || m > 64)
+            return false;
+        texts.resize((size_t)m);
+        for (auto& t : texts)
+            if (!rd_fstring(b, o, t)) return false;
+    }
+    if (b.size() - o > 16) return false;  // more than padding + package tag left: not this layout
+    d.tail.assign(b.begin() + o, b.end());
+    return true;
+}
+
+Bytes ltd_build(const LocalizeTextData& d) {
+    Bytes b;
+    put_u16(b, kLtdHeader);
+    put_i32(b, (int32_t)d.langs.size());
+    for (auto& l : d.langs) put_fstring(b, l);
+    put_i32(b, (int32_t)d.rows.size());
+    for (auto& [key, texts] : d.rows) {
+        put_u16(b, kLtdRowHeader);
+        put_fstring(b, key);
+        put_i32(b, (int32_t)texts.size());
+        for (auto& t : texts) put_fstring(b, t);
+    }
+    b.insert(b.end(), d.tail.begin(), d.tail.end());
+    return b;
+}
+
+bool ltd_fix_header(Bytes& a, size_t oldUexp, size_t newUexp) {
+    // Legacy split package: the export's SerialSize is the .uexp minus the 4-byte tag, and
+    // BulkDataStartOffset is header size + that. Both are int64s we locate by value.
+    const int64_t pairs[2][2] = {{(int64_t)oldUexp - 4, (int64_t)newUexp - 4},
+                                 {(int64_t)(a.size() + oldUexp) - 4, (int64_t)(a.size() + newUexp) - 4}};
+    std::vector<size_t> at;
+    for (auto& pr : pairs) {
+        const uint8_t* v = (const uint8_t*)&pr[0];
+        auto p = std::search(a.begin(), a.end(), v, v + 8);
+        if (p == a.end() || std::search(p + 1, a.end(), v, v + 8) != a.end()) return false;
+        at.push_back((size_t)(p - a.begin()));
+    }
+    for (int i = 0; i < 2; i++) std::memcpy(a.data() + at[i], &pairs[i][1], 8);
+    return true;
 }
 
 fs::path unreal_engine_ini(const std::string& projectName) {
