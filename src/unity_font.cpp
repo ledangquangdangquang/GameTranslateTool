@@ -529,3 +529,43 @@ int tmp_patch_vietnamese(SerializedFile& sf, Bundle& bundle, const std::function
     DeleteDC(dc);
     return patched;
 }
+
+int unity_ttf_patch_vietnamese(SerializedFile& sf, const std::function<void(const std::string&)>& log) {
+    if (sf.bigEndian) return 0;
+    auto rd = [](const Bytes& b, size_t at) {
+        return (uint32_t)b[at] | (uint32_t)b[at + 1] << 8 | (uint32_t)b[at + 2] << 16 | (uint32_t)b[at + 3] << 24;
+    };
+    int patched = 0;
+    for (auto& o : sf.objects) {
+        if (o.classID != kFont) continue;
+        Bytes obj = sf.object_data(o);
+        // m_FontData: u32 length + sfnt bytes, 4-aligned, then a short tail (ascent, descent, style, names,
+        // fallbacks, rendering mode...). The blob whose end lands within that tail is the one.
+        size_t at = 0, len = 0;
+        for (size_t p = 0; p + 8 <= obj.size(); p += 4) {
+            uint32_t n = rd(obj, p);
+            if (n < 12 || p + 4 + (size_t)n > obj.size()) continue;
+            size_t end = (p + 4 + n + 3) & ~(size_t)3;
+            uint32_t magic = rd(obj, p + 4);
+            if (end <= obj.size() && obj.size() - end <= 1024 && (magic == 0x00000100u || magic == 0x65757274u)) {
+                at = p, len = n;
+                break;
+            }
+        }
+        if (!len) continue;
+        Bytes ttf(obj.begin() + at + 4, obj.begin() + at + 4 + len);
+        std::string name = sf.peek_name(o);
+        if (ttf_missing_vietnamese(ttf) <= 0) continue;
+        if (!ttf_add_vietnamese(ttf, [&](const std::string& s) { log("  Font " + name + ": " + s); })) continue;
+        size_t tail = (at + 4 + len + 3) & ~(size_t)3;
+        Bytes out(obj.begin(), obj.begin() + at);
+        uint32_t n = (uint32_t)ttf.size();
+        for (int i = 0; i < 4; i++) out.push_back((uint8_t)(n >> (8 * i)));
+        out.insert(out.end(), ttf.begin(), ttf.end());
+        out.resize((out.size() + 3) & ~(size_t)3, 0);
+        out.insert(out.end(), obj.begin() + tail, obj.end());
+        sf.set_object_data(o.pathId, std::move(out));
+        patched++;
+    }
+    return patched;
+}

@@ -16,3 +16,9 @@
 // appending a full fresh copy of the (bigger) texture at its end and repointing the Texture2D object's
 // m_StreamData at it, so nothing already in the node moves. Returns the number of font assets patched.
 int tmp_patch_vietnamese(SerializedFile& sf, Bundle& bundle, const std::function<void(const std::string&)>& log);
+
+// Unity Font objects (classID 128) whose embedded TTF (m_FontData) lacks Vietnamese get the letters added
+// (ttf_add_vietnamese). This is what Dynamic TMP fonts and legacy UI Text render from at runtime. Needs no
+// typetree (IL2CPP builds strip it): m_FontData is found as the length-prefixed sfnt blob near the end of
+// the object. Returns the number of fonts patched.
+int unity_ttf_patch_vietnamese(SerializedFile& sf, const std::function<void(const std::string&)>& log);

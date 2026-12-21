@@ -1902,7 +1902,7 @@ void Project::inject_unity_fonts(const LogFn& log) {
             Container c = Container::load(live);
             bool changed = false;
             for (auto& [node, sf] : c.files) {
-                int n = tmp_patch_vietnamese(sf, c.bundle, log);
+                int n = tmp_patch_vietnamese(sf, c.bundle, log) + unity_ttf_patch_vietnamese(sf, log);
                 if (n > 0) {
                     changed = true;
                     totalFonts += n;
@@ -1931,7 +1931,7 @@ void Project::inject_unity_fonts(const LogFn& log) {
             log("  ! LOI font trong " + rel(live) + ": " + ex.what());
         }
     }
-    if (totalFonts > 0) log("Da them chu tieng Viet vao " + std::to_string(totalFonts) + " font TMP.");
+    if (totalFonts > 0) log("Da them chu tieng Viet vao " + std::to_string(totalFonts) + " font.");
 }
 
 void Project::inject_gm(const LogFn& log) {
