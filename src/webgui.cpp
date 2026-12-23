@@ -58,7 +58,7 @@ struct WebApp {
     std::mutex logMu;
     std::vector<std::string> logLines;
 
-    // engine: 0 Google, 1 local model
+    // engine: 0 Google, 1 local model, 2 Claude Code
     int engine = 0;
     std::string serverExe, modelPath;
     int port = 8080;
@@ -82,7 +82,7 @@ struct WebApp {
     bool context = false;  // local engine: feed recent lines as context (off: faster, parallel)
     EngineConfig engine_config() const {
         EngineConfig c;
-        c.kind = engine == 1 ? EngineConfig::Local : EngineConfig::Google;
+        c.kind = engine == 1 ? EngineConfig::Local : engine == 2 ? EngineConfig::Claude : EngineConfig::Google;
         c.port = port;
         c.context = context;
         return c;

@@ -19,6 +19,7 @@
 #include "ttf.h"
 #include "unity_font.h"
 #include "unreal.h"
+#include "zomboid.h"
 
 namespace {
 
@@ -251,11 +252,34 @@ static bool locate_godot(const fs::path& any, fs::path& root, fs::path& pck) {
     return false;
 }
 
+// Project Zomboid (Build 42+): English text is media/lua/shared/Translate/EN/*.json, flat {"key": "text"}.
+static fs::path pz_en_dir(const fs::path& root) { return root / "media" / "lua" / "shared" / "Translate" / "EN"; }
+
+// the folder (or one up to 3 levels below) holding media/lua/shared/Translate/EN
+static bool locate_pz(const fs::path& any, fs::path& root) {
+    std::error_code ec;
+    fs::path start = fs::is_directory(any, ec) ? any : any.parent_path();
+    std::vector<std::pair<fs::path, int>> stack{{start, 0}};
+    while (!stack.empty()) {
+        auto [dir, depth] = stack.back();
+        stack.pop_back();
+        if (fs::is_directory(pz_en_dir(dir), ec)) {
+            root = dir;
+            return true;
+        }
+        if (depth < 3)
+            for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+                if (it->is_directory(ec)) stack.push_back({it->path(), depth + 1});
+    }
+    return false;
+}
+
 bool Project::open(const fs::path& any_, std::string& err) {
     gm = false;
     godot = false;
     renpy = false;
     unreal = false;
+    pz = false;
     // Always absolute: CreateProcessW's lpCurrentDirectory (used to run the game's own Ren'Py for
     // template generation) must be fully qualified per its own docs - a relative one silently breaks
     // the child process's view of its own argv paths instead of erroring.
@@ -268,9 +292,11 @@ bool Project::open(const fs::path& any_, std::string& err) {
         else if (locate_godot(any, root, pck)) godot = true;
         else if (renpy_find(any, root, renpyName)) renpy = true;
         else if (locate_unreal(any, root, unrealPak)) unreal = true;
+        else if (locate_pz(any, root)) pz = true;
         else {
             err = "Khong tim thay game Unity (thu muc <Ten>_Data), GameMaker (data.win), Godot (.pck), Ren'Py "
-                  "(renpy/ + game/) hay Unreal (Content/Paks/*.pak) trong: " + pathstr(any);
+                  "(renpy/ + game/), Unreal (Content/Paks/*.pak) hay Project Zomboid (media/lua/shared/Translate) trong: " +
+                  pathstr(any);
             return false;
         }
         dataDir = root;
@@ -278,6 +304,7 @@ bool Project::open(const fs::path& any_, std::string& err) {
     company.clear();
     product.clear();
     if (gm) product = pathstr(root.filename());
+    if (pz) product = "Project Zomboid";
     if (godot) product = pathstr(pck.stem());
     if (renpy) product = renpyName;
     if (unreal) {
@@ -355,23 +382,24 @@ void Project::scan(const LogFn& log) {
 
     std::vector<TextSource> found;
     std::vector<Entry> newEntries;
-    if (gm || godot || renpy || unreal) {
+    if (gm || godot || renpy || unreal || pz) {
         if (gm) scan_gm(found, newEntries, log);
         else if (godot) scan_godot(found, newEntries, log);
         else if (renpy) scan_renpy(found, newEntries, log);
+        else if (pz) scan_pz(found, newEntries, log);
         else scan_unreal(found, newEntries, log);
         for (auto& e : newEntries) {
             auto pv = prevVi.find(e.id);
             if (pv != prevVi.end()) e.vi = pv->second;
         }
     }
-    if (!gm && !godot && !renpy && !unreal) {
+    if (!gm && !godot && !renpy && !unreal && !pz) {
         scan_unity_loc(found, newEntries, log);
         scan_unity_tr(found, newEntries, log);
         scan_unity_csv(found, newEntries, log);
         scan_unity_jsonloc(found, newEntries, log);
     }
-    auto files = (gm || godot || renpy || unreal) ? std::vector<fs::path>{} : candidate_files();
+    auto files = (gm || godot || renpy || unreal || pz) ? std::vector<fs::path>{} : candidate_files();
     for (size_t i = 0; i < files.size(); i++) {
         const fs::path& live = files[i];
         log("[" + std::to_string(i + 1) + "/" + std::to_string(files.size()) + "] " + rel(live));
@@ -450,6 +478,7 @@ void Project::scan(const LogFn& log) {
             : godot ? "Khong tim thay file .json tieng Anh (vd. localization/eng/*.json) trong file .pck."
             : renpy ? "Ren'Py khong sinh duoc file dich (xem log o tren)."
             : unreal ? "Khong tim thay .locres tieng Anh nao trong pak (hoac repak/UnrealLocres bi thieu trong tools/)."
+            : pz     ? "Khong tim thay file .json nao trong media/lua/shared/Translate/EN (ban Build 41 dung .txt, chua ho tro)."
                     : "Khong tim thay dinh dang chu nao duoc ho tro (I2 / Unity Localization / JSON / Dialogue System).");
 }
 
@@ -577,6 +606,96 @@ void Project::scan_gm(std::vector<TextSource>& found, std::vector<Entry>& out, c
     } catch (const std::exception& ex) {
         log("    ! data.win: " + std::string(ex.what()));
     }
+}
+
+// Project Zomboid: one source per EN/*.json (language.json only holds the language's name). The EN files
+// themselves are rewritten (from .bak), so the game shows Vietnamese with its language left on English.
+void Project::scan_pz(std::vector<TextSource>& found, std::vector<Entry>& out, const LogFn& log) {
+    std::map<std::string, TextSource> prev;
+    for (auto& s : sources) prev[source_key(s)] = s;
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (auto it = fs::directory_iterator(pz_en_dir(root), ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec) && lower(pathstr(it->path().extension())) == ".json" &&
+            lower(pathstr(it->path().filename())) != "language.json")
+            files.push_back(it->path());
+    std::sort(files.begin(), files.end());
+    for (auto& live : files) {
+        bool hasBak = fs::exists(bak_of(live), ec);
+        TextMap text = json_flat_read(read_text(hasBak ? bak_of(live) : live));
+        if (text.empty()) continue;
+        TextSource s;
+        s.file = rel(live);
+        s.kind = "pzjson";
+        s.asset = pathstr(live.stem());
+        s.count = (int)text.size();
+        s.enabled = s.asset != "SurvivorNames";  // thousands of people's names: nothing to translate
+        auto p = prev.find(source_key(s));
+        if (p != prev.end()) s.enabled = p->second.enabled;
+        int idx = (int)found.size();
+        found.push_back(s);
+        if (!s.enabled) {
+            log("    - " + s.label() + " (tat - bat trong danh sach nguon neu can)");
+            continue;
+        }
+        std::unordered_map<std::string, std::string> liveText;
+        if (hasBak)
+            for (auto& kv : json_flat_read(read_text(live))) liveText[kv.first] = kv.second;
+        for (auto& [key, t] : text) {
+            Entry e;
+            e.id = source_key(s) + "|" + key;
+            e.src = idx;
+            e.key = key;
+            e.en = t;
+            auto lv = liveText.find(key);
+            if (lv != liveText.end() && lv->second != t) e.vi = lv->second;  // already translated in game
+            out.push_back(std::move(e));
+        }
+        log("    + " + s.label() + " - " + std::to_string(text.size()) + " dong");
+    }
+}
+
+// The game runs its text through Java's String.format: a lone '%' ("25% off") throws and the line is lost,
+// so the English writes "%%". A translation's lone '%' (not "%%", not an argument "%1") gets doubled.
+static std::string pz_escape_percent(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        out += s[i];
+        if (s[i] != '%') continue;
+        if (i + 1 < s.size() && s[i + 1] == '%') out += s[++i];
+        else if (i + 1 >= s.size() || !std::isdigit((unsigned char)s[i + 1])) out += '%';
+    }
+    return out;
+}
+
+void Project::inject_pz(const LogFn& log) {
+    std::error_code ec;
+    bool wide = false;
+    for (size_t i = 0; i < sources.size(); i++) {
+        const TextSource& s = sources[i];
+        if (!s.enabled || s.kind != "pzjson") continue;
+        std::map<std::string, std::string> tr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& e : entries)
+                if (e.src == (int)i && !e.vi.empty()) tr[e.key] = pz_escape_percent(e.vi);
+        }
+        for (auto& kv : tr)
+            for (char32_t c : utf8_to_u32(kv.second)) wide |= c >= 0xC0;
+        fs::path live = root / u8path(s.file);
+        try {
+            if (!fs::exists(bak_of(live), ec)) fs::copy_file(live, bak_of(live));
+            int n = 0;
+            write_file(live, json_flat_apply(read_text(bak_of(live)), tr, n));
+            log("  " + s.label() + ": ghi " + std::to_string(n) + " dong");
+        } catch (const std::exception& ex) {
+            log("  ! LOI khi ghi " + s.file + ": " + ex.what());
+        }
+    }
+    // the bitmap fonts have no U+1EA0-U+1EF9 (ạ ả ấ ... ỹ): composed from their own glyphs (zomboid.cpp)
+    if (wide) pz_patch_fonts(root / "media" / "fonts", log);
+    save();
+    log("Ghi vao game xong (de len file EN). De ngon ngu game la English roi mo game de kiem tra.");
 }
 
 // Godot: English .json files inside <name>.pck - a .json with an English folder or file name on its
@@ -1614,7 +1733,10 @@ int Project::translated_count() const {
 // several times the throughput of one-at-a-time for almost no extra latency per line. Context mode
 // stays sequential (each line needs the previous translations). A server started outside the app with
 // one slot still works, the requests just queue.
+// Claude Code runs the same number of `claude -p` processes, each with a batch of lines.
 const int kLocalWorkers = 4;
+// a claude process takes seconds to start and answer: many lines per call, small enough for one reply
+const size_t kClaudeLines = 40, kClaudeBytes = 8000;
 
 // Each distinct source line is translated once and copied to every entry with that text.
 static int translate_parallel(Project& p, const std::vector<size_t>& todo,
@@ -1643,30 +1765,61 @@ static int translate_parallel(Project& p, const std::vector<size_t>& todo,
     std::atomic<int> failed{0};
     std::mutex saveMu;
     auto lastSave = std::chrono::steady_clock::now();
+    auto finish = [&](const std::string& en, const std::optional<std::string>& vi, const std::string& error) {
+        const std::vector<size_t>& idx = who.find(en)->second;  // read-only after setup
+        if (!vi) {
+            failed++;
+            log("  ! khong dich duoc (" + error + "): " + en.substr(0, 60));
+        } else {
+            std::lock_guard<std::mutex> lk(p.mu);
+            for (size_t i : idx) p.entries[i].vi = *vi == en ? "" : *vi;
+        }
+        done += (int)idx.size();
+        std::unique_lock<std::mutex> sl(saveMu, std::try_to_lock);
+        if (sl && std::chrono::steady_clock::now() - lastSave > std::chrono::seconds(10)) {
+            p.save();
+            lastSave = std::chrono::steady_clock::now();
+        }
+    };
+    std::mutex batchMu;
+    auto next_batch = [&] {
+        std::lock_guard<std::mutex> lk(batchMu);
+        std::vector<std::string> b;
+        for (size_t bytes = 0; next < uniq.size() && b.size() < kClaudeLines; next++) {
+            bytes += uniq[next].size();
+            if (!b.empty() && bytes > kClaudeBytes) break;
+            b.push_back(uniq[next]);
+        }
+        return b;
+    };
+    auto claude_worker = [&] {
+        for (std::vector<std::string> batch; !stop && !(batch = next_batch()).empty();) {
+            std::vector<std::string> miss;
+            auto run = [&](const std::vector<std::string>& lines, bool last) {
+                auto vi = claude_translate(lines, p.glossary, p.name(), stop);
+                for (size_t i = 0; i < lines.size(); i++) {
+                    if (!vi[i].empty()) finish(lines[i], vi[i], "");
+                    else if (stop) continue;  // killed half-way, not a failure
+                    else if (last) finish(lines[i], std::nullopt, "Claude bo sot dong hoac lam mat tag/bien {0}");
+                    else miss.push_back(lines[i]);
+                }
+            };
+            run(batch, false);
+            // once more in small groups, so one bad line can't take the whole batch down
+            for (size_t i = 0; i < miss.size() && !stop; i += 10)
+                run({miss.begin() + i, miss.begin() + std::min(i + 10, miss.size())}, true);
+        }
+    };
     auto worker = [&] {
         try {
+            if (engine.kind == EngineConfig::Claude) return claude_worker();
             Translator tr(p.glossary, engine);
             for (size_t k; !stop && (k = next++) < uniq.size();) {
-                const std::string& en = uniq[k];
-                std::optional<std::string> vi = tr.translate(en);
-                const std::vector<size_t>& idx = who.find(en)->second;  // read-only after setup
-                if (!vi) {
-                    failed++;
-                    log("  ! khong dich duoc (" + tr.last_error() + "): " + en.substr(0, 60));
-                } else {
-                    std::lock_guard<std::mutex> lk(p.mu);
-                    for (size_t i : idx) p.entries[i].vi = *vi == en ? "" : *vi;
-                }
-                done += (int)idx.size();
-                std::unique_lock<std::mutex> sl(saveMu, std::try_to_lock);
-                if (sl && std::chrono::steady_clock::now() - lastSave > std::chrono::seconds(10)) {
-                    p.save();
-                    lastSave = std::chrono::steady_clock::now();
-                }
+                std::optional<std::string> vi = tr.translate(uniq[k]);
+                finish(uniq[k], vi, tr.last_error());
             }
         } catch (const std::exception& e) {
-            log(std::string("LOI luong dich: ") + e.what());
-            stop = true;
+            if (!stop.exchange(true)) log(std::string("LOI luong dich: ") + e.what());  // once, not per worker
         }
     };
     std::vector<std::thread> ts;
@@ -1701,7 +1854,7 @@ void Project::translate(bool all, std::atomic<bool>& stop, std::atomic<int>& don
     // rolling window of recent (source, translation) pairs for context mode (local engine)
     bool useCtx = engine.kind == EngineConfig::Local && engine.context;
     std::vector<std::pair<std::string, std::string>> ctx;
-    if (engine.kind == EngineConfig::Local && !useCtx)
+    if (engine.kind == EngineConfig::Claude || (engine.kind == EngineConfig::Local && !useCtx))
         failed = translate_parallel(*this, todo, cache, stop, done, log, engine);
     else
     for (size_t i : todo) {
@@ -1768,7 +1921,7 @@ void Project::translate_rows(const std::vector<int>& indices, std::atomic<bool>&
     total = (int)todo.size();
     done = 0;
     int failed = 0;
-    if (engine.kind == EngineConfig::Local && !engine.context)
+    if (engine.kind == EngineConfig::Claude || (engine.kind == EngineConfig::Local && !engine.context))
         failed = translate_parallel(*this, todo, cache, stop, done, log, engine);
     else
     for (size_t i : todo) {
@@ -1817,6 +1970,7 @@ void Project::inject(const LogFn& log) {
     if (godot) return inject_godot(log);
     if (renpy) return inject_renpy(log);
     if (unreal) return inject_unreal(log);
+    if (pz) return inject_pz(log);
     inject_unity_loc(log);
     inject_unity_tr(log);
     inject_unity_csv(log);
@@ -2231,6 +2385,7 @@ void Project::restore(const LogFn& log) {
                : "Da xoa game/tl/" + renpyLang + ": game ve lai tieng Anh. Ban dich van con trong _unitytl.json.");
         return;
     }
+    if (pz) n += pz_restore_fonts(root / "media" / "fonts", log);
     std::vector<fs::path> files;
     for (auto& s : sources) files.push_back(dataDir / u8path(s.file));
     files.push_back(gm ? root / "data.win" : dataDir / "StreamingAssets" / "aa" / "catalog.bin");
@@ -2274,6 +2429,11 @@ void Project::restore(const LogFn& log) {
 // ------------------------------------------------------------------ Player.log
 fs::path Project::player_log() const {
     if (unreal) return unreal_log_path(unrealProjectName);
+    if (pz) {  // ~/Zomboid/console.txt
+        const char* h = getenv("USERPROFILE");
+        if (!h) h = getenv("HOME");
+        return h ? u8path(h) / "Zomboid" / "console.txt" : fs::path();
+    }
     if (renpy) {  // traceback.txt (script error, written next to log.txt) says more than log.txt
         std::error_code ec;
         return fs::exists(root / "traceback.txt", ec) ? root / "traceback.txt" : root / "log.txt";
@@ -2306,6 +2466,7 @@ void Project::check_log(const LogFn& log) const {
     std::vector<const char*> keys = {"CRC Mismatch", "is corrupted", "Failed to read data for the AssetBundle",
                                      "Exception", "Crash!!!"};
     if (godot) keys = {"ERROR", "Exception", "Loading locale"};
+    if (pz) keys = {"ERROR", "Exception"};
     if (renpy) keys = {"Error", "error", "Exception", "File \"game/", "Traceback"};
     if (unreal) keys = {"Error:", "Fatal error", "Assertion failed", "LogLinker: Warning"};
     int shown = 0, errors = 0;

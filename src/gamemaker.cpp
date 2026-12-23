@@ -1009,6 +1009,8 @@ bool pack(std::vector<RenderedGlyph*>& gs, int W, int H) {
 
 }  // namespace
 
+bool gm_encode_png(const std::vector<uint8_t>& bgra, int w, int h, Bytes& out) { return encode_png(bgra, w, h, out); }
+
 bool gm_patch_fonts(Bytes& data, const std::u32string& wanted, const std::string& familyUtf8,
                     const std::string& pixelFamilyUtf8, const std::function<void(const std::string&)>& log,
                     bool fold3) {

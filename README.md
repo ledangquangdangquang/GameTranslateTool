@@ -92,6 +92,11 @@ hoặc mất tích vì font gốc của game không có glyph đó. App tự vá
      - Model dùng khoảng 3,3 GB VRAM và dịch mỗi dòng mất khoảng 0,5 giây.
      - Mỗi dòng được gửi nguyên văn kèm prompt chuẩn của Hy-MT. Nếu dòng có thuật ngữ trong bảng thuật
        ngữ, hoặc model làm mất tag, app chuyển sang cách che tag như với Google.
+   - **Claude Code (lệnh claude)**: gọi `claude -p` đã cài trên máy, dùng tài khoản Claude đang đăng nhập
+     (không cần API key, tính vào hạn mức của gói). Cần cài Claude Code và chạy `claude` một lần để đăng nhập.
+     - Mỗi lần gọi gửi tối đa 40 dòng, 4 lần gọi song song, dùng model Sonnet.
+     - Hết hạn mức hoặc chưa đăng nhập thì app dừng và báo trong log; bấm dịch lại để làm tiếp phần còn lại.
+     - Dòng lệnh: `unitytl-cli translate <thư mục game> --claude`.
 4. Rà soát trong bảng chữ:
    - Lọc theo *Chưa dịch* hoặc *Lỗi tag*.
    - Bấm vào một dòng để sửa bản dịch, app tự lưu.

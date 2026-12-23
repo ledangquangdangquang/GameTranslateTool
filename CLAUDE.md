@@ -49,7 +49,7 @@ CLI for end-to-end checks: `unitytl-cli scan|translate|inject|restore|log|probe 
 - Unity pipeline: `bundle` (UnityFS, LZ4) → `serialized` (SerializedFile) → `typetree` → `formats`
   (text kinds: I2, StringTable, Dialogue System, TSV, loose CSV/JSON…) → `catalog` (disable Addressables
   CRC for edited bundles). Other engines are one file each (`gamemaker`, `godot`, `renpy`, `unreal`).
-- `translate`: Google or an OpenAI-compatible local server (llama.cpp `llama-server` + GGUF, reused if
+- `translate`: Google, Claude Code (`claude -p`, batched) or an OpenAI-compatible local server (llama.cpp `llama-server` + GGUF, reused if
   already running on the port), tag protection, glossary, context. `downloader` fetches pinned llama.cpp
   + model with SHA-256 checks. Fonts: `ttf` (add glyphs to real TTF), `unity_font` (TMP SDF atlas).
 - Web GUI: one detached thread per connection; long jobs run on a background thread via `WebApp::run()`,

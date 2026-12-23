@@ -57,6 +57,8 @@ std::u32string utf8_to_u32(const std::string& s);
 
 // A texture page blob (PNG or GameMaker QOI "fioq") -> BGRA pixels.
 bool gm_decode_texture(const uint8_t* p, size_t size, int& w, int& h, std::vector<uint8_t>& bgra);
+// BGRA pixels -> PNG (Windows: WIC, so COM must be initialized on the calling thread).
+bool gm_encode_png(const std::vector<uint8_t>& bgra, int w, int h, Bytes& out);
 
 // ---- text compiled into the game's code (STRG chunk of data.win; Tales of the Moon has no text file).
 // Code refers to a string by its STRG id, assets point straight at the bytes, so a translation is appended

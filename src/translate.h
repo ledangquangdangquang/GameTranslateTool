@@ -1,6 +1,7 @@
 // Machine translation (Google, one string per request - batching misaligns lines) with
 // protection of tags, placeholders, line breaks, names and glossary terms.
 #pragma once
+#include <atomic>
 #include <map>
 #include <optional>
 #include <string>
@@ -18,7 +19,7 @@ struct Glossary {
 
 // Which engine does the actual translation of one protected segment.
 struct EngineConfig {
-    enum Kind { Google, Local } kind = Google;
+    enum Kind { Google, Local, Claude } kind = Google;
     int port = 8080;  // Local: llama-server (OpenAI-compatible) on 127.0.0.1:port
     bool context = false;  // Local only: feed recent lines as prior chat turns for coherent dialogue
 };
@@ -59,6 +60,15 @@ std::optional<std::string> local_translate(const std::string& text, const std::s
                                            const std::vector<std::pair<std::string, std::string>>& context = {},
                                            const std::vector<std::pair<std::string, std::string>>& terms = {});
 bool local_server_ready(int port);  // GET /health == 200
+
+// One headless `claude -p` call (the installed Claude Code and its sign-in, no API key) for a batch of lines.
+// Same size as `lines`; "" = that line was not translated (missing, or it lost a tag). Everything not finished
+// is "" when `stop` is set. Throws runtime_error when Claude Code itself fails: not installed, signed out,
+// usage limit - pointless to go on with other batches.
+std::vector<std::string> claude_translate(const std::vector<std::string>& lines, const Glossary& g,
+                                          const std::string& game, std::atomic<bool>& stop);
+// The checked translations in the stdout of `claude -p --output-format json`; throws like claude_translate.
+std::vector<std::string> parse_claude_reply(const std::string& reply, const std::vector<std::string>& lines);
 
 struct HttpResult {
     unsigned status = 0;  // 0 = connection failed

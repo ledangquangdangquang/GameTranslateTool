@@ -11,7 +11,7 @@ add_library(unitytl_core STATIC
   src/bytes.cpp src/json.cpp src/lz4.cpp src/bzip2.cpp src/bundle.cpp src/serialized.cpp
   src/typetree.cpp src/csv.cpp src/formats.cpp src/catalog.cpp src/translate.cpp src/project.cpp
   src/downloader.cpp src/gamemaker.cpp src/godot.cpp src/ttf.cpp src/renpy.cpp src/unity_font.cpp
-  src/probe.cpp src/unreal.cpp
+  src/probe.cpp src/unreal.cpp src/zomboid.cpp
   third_party/zstd/zstddeclib.c)
 target_include_directories(unitytl_core PRIVATE third_party/zstd)
 target_link_libraries(unitytl_core PUBLIC winhttp bcrypt dxgi dxguid windowscodecs gdi32 ole32 uuid z)

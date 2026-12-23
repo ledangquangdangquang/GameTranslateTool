@@ -1,6 +1,6 @@
 // unitytl-cli: same engine as the GUI, for scripting and testing.
 //   unitytl-cli scan <game folder>
-//   unitytl-cli translate <game folder> [--all] [--limit N] [--local [--port 8080]]
+//   unitytl-cli translate <game folder> [--all] [--limit N] [--local [--port 8080] | --claude]
 //   unitytl-cli inject <game folder> [--font "Constantia"] [--fold3]   (GameMaker only)
 //   unitytl-cli restore <game folder>
 //   unitytl-cli log <game folder>
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < argc; i++) args.push_back(argv[i]);
 #endif
     if (args.size() < 3) {
-        say("unitytl-cli scan|translate|inject|restore|log|probe <thu muc game> [--all] [--limit N] [--top N]");
+        say("unitytl-cli scan|translate|inject|restore|log|probe <thu muc game> [--all] [--limit N] [--local|--claude] [--top N]");
         return 2;
     }
     const std::string& cmd = args[1];
@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
                 if (args[i] == "--all") all = true;
                 if (args[i] == "--limit" && i + 1 < args.size()) limit = std::stoi(args[++i]);
                 if (args[i] == "--local") engine.kind = EngineConfig::Local;  // llama-server must be running
+                if (args[i] == "--claude") engine.kind = EngineConfig::Claude;  // Claude Code, signed in
                 if (args[i] == "--port" && i + 1 < args.size()) engine.port = std::stoi(args[++i]);
             }
             std::atomic<bool> stop{false};

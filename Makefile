@@ -23,7 +23,7 @@ CORE_SRC := \
   src/bytes.cpp src/json.cpp src/lz4.cpp src/bzip2.cpp src/bundle.cpp src/serialized.cpp \
   src/typetree.cpp src/csv.cpp src/formats.cpp src/catalog.cpp src/translate.cpp src/project.cpp \
   src/downloader.cpp src/gamemaker.cpp src/godot.cpp src/ttf.cpp src/renpy.cpp src/unity_font.cpp \
-  src/probe.cpp src/unreal.cpp src/fontsys.cpp
+  src/probe.cpp src/unreal.cpp src/zomboid.cpp src/fontsys.cpp
 
 CORE_OBJ := $(patsubst src/%.cpp,$(BUILD)/%.o,$(CORE_SRC))
 STB_OBJ  := $(BUILD)/stb_impl.o

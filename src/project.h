@@ -46,6 +46,7 @@ public:
     fs::path unrealPak;             // the game's own (untouched) main .pak
     std::string unrealProjectName;  // e.g. "VotV" - also the folder name under %LOCALAPPDATA%
     fs::path unreal_scratch() const { return root / "_unitytl_unreal"; }
+    bool pz = false;  // Project Zomboid (Build 42+): media/lua/shared/Translate/EN/*.json rewritten in place
     std::string company, product;
     std::vector<TextSource> sources;
     std::vector<Entry> entries;
@@ -129,6 +130,8 @@ private:
                             const LogFn& log);
     void inject_unreal_locres(const LogFn& log);
     void inject_unreal_ltd(const LogFn& log);
+    void scan_pz(std::vector<TextSource>& found, std::vector<Entry>& entries, const LogFn& log);
+    void inject_pz(const LogFn& log);
     fs::path unity_loc_live() const;
     fs::path unity_tr_live() const;
     std::string rel(const fs::path& p) const;

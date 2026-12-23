@@ -40,7 +40,7 @@ Do not delete `CMakeLists.txt`/`build.bat`; they are the Windows build path.
 | Unity | `bundle` `serialized` `typetree` `formats` `catalog` | UnityFS, SerializedFile, typetree, text kinds, catalog CRC |
 | Other engines | `gamemaker` `godot` `renpy` `unreal` | per-engine read/write |
 | Fonts | `ttf` `unity_font` | add Vietnamese glyphs to real TTF / TMP SDF atlas |
-| Translation | `translate` | Google + local model, tag protection, glossary, **context** |
+| Translation | `translate` | Google + local model + Claude Code (`claude -p`), tag protection, glossary, **context** |
 | Orchestration | `project` | scan/save/inject/restore for all 5 engines |
 | Model download | `downloader` | pick + download GGUF + llama.cpp, verify SHA-256 |
 | Diagnostics | `probe` | scan files for English-looking runs when `scan` finds nothing |

@@ -150,7 +150,8 @@ struct App {
     std::vector<std::string> logLines;
     bool logScroll = false;
 
-    // translation engine: 0 = Google (online), 1 = local model through llama-server
+    // translation engine: 0 = Google (online), 1 = local model through llama-server,
+    // 2 = Claude Code (claude -p)
     int engine = 0;
     std::string serverExe, modelPath;
     int port = 8080;
@@ -161,7 +162,7 @@ struct App {
     bool context = false;  // local engine: feed recent lines as context (off: faster, parallel)
     EngineConfig engine_config() const {
         EngineConfig c;
-        c.kind = engine == 1 ? EngineConfig::Local : EngineConfig::Google;
+        c.kind = engine == 1 ? EngineConfig::Local : engine == 2 ? EngineConfig::Claude : EngineConfig::Google;
         c.port = port;
         c.context = context;
         return c;
@@ -418,10 +419,10 @@ static void draw(App& a) {
         ImGui::EndDisabled();
 
         // ---- translation engine
-        const char* engines[] = {"Google (online)", "Model local (GPU)"};
+        const char* engines[] = {"Google (online)", "Model local (GPU)", "Claude Code (lệnh claude)"};
         ImGui::SetNextItemWidth(-1);
         ImGui::BeginDisabled(busy);
-        if (ImGui::Combo("##engine", &a.engine, engines, 2)) a.save_settings();
+        if (ImGui::Combo("##engine", &a.engine, engines, 3)) a.save_settings();
         ImGui::EndDisabled();
         if (a.engine == 1) {
             bool ready = a.serverReady;
@@ -465,7 +466,7 @@ static void draw(App& a) {
             }
         }
         ImGui::BeginDisabled(busy || (a.engine == 1 && !a.serverReady));
-        std::string trLabel = std::string("Dịch các dòng chưa dịch (") + (a.engine == 1 ? "model local" : "Google") + ")";
+        std::string trLabel = std::string("Dịch các dòng chưa dịch (") + (a.engine == 1 ? "model local" : a.engine == 2 ? "Claude Code" : "Google") + ")";
         if (ImGui::Button(trLabel.c_str(), ImVec2(-1, 0)))
             a.run("Dịch", [&a] {
                 a.proj.reload_glossary();
@@ -518,6 +519,7 @@ static void draw(App& a) {
         if (ImGui::Button(a.proj.godot    ? "Xem log game (godot.log)"
                           : a.proj.renpy  ? "Xem log game (log.txt / traceback.txt)"
                           : a.proj.unreal ? "Xem log game (.log)"
+                          : a.proj.pz     ? "Xem log game (console.txt)"
                                           : "Xem Player.log",
                           ImVec2(-1, 0)))
             a.proj.check_log(a.logger());

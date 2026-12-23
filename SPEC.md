@@ -78,7 +78,8 @@ encrypted `.pck`.
 ## 4. Translation
 
 - **Engine**: Google (free `gtx` endpoint, one request per line) or a **local model** (Tencent Hy-MT2-1.8B
-  via `llama-server`, OpenAI API at `127.0.0.1:<port>`).
+  via `llama-server`, OpenAI API at `127.0.0.1:<port>`), or **Claude Code** (`claude -p` with the user's own
+  sign-in, batches of up to 40 lines, 4 processes; `ANTHROPIC_API_KEY` is never used).
 - **Tag protection**: `<color=…>`, `{0}`, `[player]`, Scribble `[c_red]`, SmartFormat `{X:plural:a|b}`,
   line breaks. A translation that drops a tag is **kept as English**, not written.
 - **Glossary** `_unitytl_glossary.json`: `keep` (never translated), `terms` (fixed in-sentence term),

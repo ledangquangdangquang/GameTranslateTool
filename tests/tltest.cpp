@@ -1,6 +1,6 @@
 // Translates the lines of a flat {"key": "text"} JSON file that contain `filter` with the local model
 // and checks every placeholder/tag survived (translation_ok):
-//   tltest <file.json> <filter> [max] [port]
+//   tltest <file.json> <filter> [max] [port] [glossary.json]
 // g++ -std=c++17 -O2 -Isrc -o build/tltest.exe tests/tltest.cpp src/translate.cpp src/json.cpp src/bytes.cpp -static -municode -lwinhttp
 #ifdef _WIN32
 #include <windows.h>
@@ -25,7 +25,7 @@ static void say(const std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        say("tltest <file.json> <filter> [max] [port]");
+        say("tltest <file.json> <filter> [max] [port] [glossary.json]");
         return 2;
     }
     std::string filter = argv[2];
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     eng.kind = EngineConfig::Local;
     if (argc > 4) eng.port = atoi(argv[4]);
     Json j = Json::parse(read_text(argv[1]));
-    Translator tr(Glossary{}, eng);
+    Translator tr(argc > 5 ? Glossary::load_or_default(argv[5]) : Glossary{}, eng);
     int n = 0, ok = 0, fail = 0;
     for (auto& [k, v] : j.members()) {
         const std::string& en = v.str();

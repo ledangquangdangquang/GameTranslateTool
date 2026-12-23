@@ -157,6 +157,7 @@ const char* kIndexHtml = R"HTML(<!doctype html>
       <select id="engine" onchange="saveEngine()">
         <option value="0">Google (online)</option>
         <option value="1">Model local (GPU)</option>
+        <option value="2">Claude Code (lệnh claude)</option>
       </select>
       <div id="localBox" style="display:none" class="stack">
         <div class="row">
@@ -383,7 +384,7 @@ function applyState(s){
   if(document.activeElement!==$('serverExe')) $('serverExe').value=s.serverExe||'';
   if(document.activeElement!==$('model')) $('model').value=s.model||'';
   $('localBox').style.display=s.engine==1?'':'none';
-  $('engineBadge').textContent=s.engine==1?('Model: '+(s.serverReady?'đang chạy':(s.serverRunning?'đang nạp...':'chưa chạy'))):'Google';
+  $('engineBadge').textContent=s.engine==1?('Model: '+(s.serverReady?'đang chạy':(s.serverRunning?'đang nạp...':'chưa chạy'))):s.engine==2?'Claude Code':'Google';
   const ms=$('modelStatus');
   ms.textContent='Model: '+(s.serverReady?'đang chạy':(s.serverRunning?'đang nạp...':'chưa chạy'));
   ms.className='pill '+(s.serverReady?'ok':(s.serverRunning?'warn':''));
@@ -504,7 +505,7 @@ function renderCompact(){
      <div class="hint" style="text-align:center;margin-top:6px">${s.jobName} ${s.total?s.done+'/'+s.total:''}${s.etaText?' — '+s.etaText:''}</div>`; }
   if(qa){ const row=(l,n,cls)=>`<div class="cw-stat"><span class="mut">${l}</span><b class="${n>0?cls:'mut'}">${n}</b></div>`;
     h+=`<hr class="cw-rule">`+row('Lỗi tag',qa.tag,'err')+row('Nghi chưa dịch',qa.copy,'warn')+row('Dài bất thường',qa.length,'warn')+row('Không nhất quán',qa.inconsistent,'warn')+row('Mất in nghiêng',qa.style,'mut'); }
-  h+=`<hr class="cw-rule"><div class="hint" style="margin-bottom:8px">Engine: ${s.engine==1?('Model local — '+(s.serverReady?'đang chạy':'chưa chạy')):'Google'}</div><div class="cw-actions">`;
+  h+=`<hr class="cw-rule"><div class="hint" style="margin-bottom:8px">Engine: ${s.engine==1?('Model local — '+(s.serverReady?'đang chạy':'chưa chạy')):s.engine==2?'Claude Code':'Google'}</div><div class="cw-actions">`;
   const trDis=(s.busy||(s.engine==1&&!s.serverReady))?'disabled':'';
   h+=`<button class="primary" ${trDis} onclick="translate('untranslated')">Dịch các dòng chưa dịch</button>`;
   h+=`<button ${s.busy?'disabled':''} onclick="post('/api/inject')">Ghi vào game</button>`;
